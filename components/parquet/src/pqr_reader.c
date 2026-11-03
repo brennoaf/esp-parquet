@@ -225,6 +225,18 @@ static void parse_column_metadata(parse_context *context, pqr_chunk_info *chunk)
     int16_t id;
     while (pqr_tin_field(&context->tin, &last, &type, &id)) {
         switch (id) {
+        case 2:
+            if (type == PQR_TC_LIST) {
+                uint8_t element;
+                uint32_t count = pqr_tin_list(&context->tin, &element);
+                for (uint32_t i = 0; i < count && context->tin.status == PQR_OK; i++) {
+                    int32_t encoding = pqr_tin_i32(&context->tin);
+                    if (encoding >= 0 && encoding < 32) chunk->encodings |= 1u << encoding;
+                }
+                break;
+            }
+            pqr_tin_skip(&context->tin, type, 0);
+            break;
         case 4: chunk->codec = (pqr_codec)pqr_tin_i32(&context->tin); break;
         case 5: chunk->num_values = pqr_tin_i64(&context->tin); break;
         case 6: chunk->total_uncompressed_size = pqr_tin_i64(&context->tin); break;

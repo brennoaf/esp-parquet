@@ -123,6 +123,7 @@ typedef struct {
     int64_t null_count;
     pqr_bytes min;
     pqr_bytes max;
+    uint32_t encodings;
 } pqr_chunk_info;
 
 typedef struct {

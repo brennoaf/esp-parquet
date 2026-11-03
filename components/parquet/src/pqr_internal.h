@@ -85,6 +85,22 @@ static inline void pqr_store32(uint8_t *out, uint32_t value)
     __builtin_memcpy(out, &value, sizeof(value));
 }
 
+static inline void pqr_copy8(uint8_t *out, const uint8_t *in)
+{
+    uint32_t a = pqr_load32(in);
+    uint32_t b = pqr_load32(in + 4);
+    pqr_store32(out, a);
+    pqr_store32(out + 4, b);
+}
+
+static inline void pqr_copy16_trailing(uint8_t *out, const uint8_t *from)
+{
+    pqr_store32(out, pqr_load32(from));
+    pqr_store32(out + 4, pqr_load32(from + 4));
+    pqr_store32(out + 8, pqr_load32(from + 8));
+    pqr_store32(out + 12, pqr_load32(from + 12));
+}
+
 static inline void pqr_copy_match(uint8_t *out, size_t offset, size_t length)
 {
     const uint8_t *from = out - offset;
@@ -124,6 +140,9 @@ pqr_status pqr_decompress(pqr_codec codec, const uint8_t *input, size_t input_le
 pqr_status pqr_snappy_decompress(const uint8_t *input, size_t input_length, uint8_t *output, size_t output_length);
 pqr_status pqr_lz4_decompress(const uint8_t *input, size_t input_length, uint8_t *output, size_t output_length,
                               size_t *produced);
+size_t pqr_inflate_workspace(void);
+pqr_status pqr_inflate(const uint8_t *input, size_t input_length, size_t *consumed, uint8_t *output,
+                       size_t output_length, size_t *produced, void *workspace);
 size_t pqr_zstd_workspace(void);
 pqr_status pqr_zstd_decompress(const uint8_t *input, size_t input_length, uint8_t *output, size_t output_length,
                                void *workspace);

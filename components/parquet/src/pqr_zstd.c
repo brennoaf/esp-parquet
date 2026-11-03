@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include <string.h>
 
 #include "pqr_internal.h"
@@ -27,8 +28,17 @@ typedef struct {
 typedef struct {
     fse_entry entries[1u << FSE_MAX_LOG];
     unsigned log;
-    bool valid;
 } fse_table;
+
+typedef struct {
+    uint32_t base;
+    uint32_t meta;
+} seq_entry;
+
+typedef struct {
+    const seq_entry *active;
+    unsigned log;
+} seq_table;
 
 typedef struct {
     uint8_t symbol;
@@ -36,10 +46,13 @@ typedef struct {
 } huf_entry;
 
 typedef struct {
-    fse_table literal_lengths;
-    fse_table match_lengths;
-    fse_table offsets;
-    fse_table weights_table;
+    seq_table literal_lengths;
+    seq_table match_lengths;
+    seq_table offsets;
+    seq_entry literal_length_entries[1u << LL_MAX_LOG];
+    seq_entry match_length_entries[1u << ML_MAX_LOG];
+    seq_entry offset_entries[1u << OF_MAX_LOG];
+    fse_table scratch;
     huf_entry huffman[1u << HUF_MAX_LOG];
     unsigned huffman_log;
     bool huffman_valid;
@@ -75,15 +88,53 @@ static const uint8_t ml_bits[53] = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
 };
-static const int16_t ll_default[36] = {
-    4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1,
+static const seq_entry ll_predefined[64] = {
+    { 0u, 0x400u }, { 0u, 0x100400u }, { 1u, 0x200500u }, { 3u, 0x500u },
+    { 4u, 0x500u }, { 6u, 0x500u }, { 7u, 0x500u }, { 9u, 0x500u },
+    { 10u, 0x500u }, { 12u, 0x500u }, { 14u, 0x600u }, { 16u, 0x501u },
+    { 20u, 0x501u }, { 22u, 0x501u }, { 28u, 0x502u }, { 32u, 0x503u },
+    { 48u, 0x504u }, { 64u, 0x200506u }, { 128u, 0x507u }, { 256u, 0x608u },
+    { 1024u, 0x60au }, { 4096u, 0x60cu }, { 0u, 0x200400u }, { 1u, 0x400u },
+    { 2u, 0x500u }, { 4u, 0x200500u }, { 5u, 0x500u }, { 7u, 0x200500u },
+    { 8u, 0x500u }, { 10u, 0x200500u }, { 11u, 0x500u }, { 13u, 0x600u },
+    { 16u, 0x200501u }, { 18u, 0x501u }, { 22u, 0x200501u }, { 24u, 0x502u },
+    { 32u, 0x200503u }, { 40u, 0x503u }, { 64u, 0x406u }, { 64u, 0x100406u },
+    { 128u, 0x200507u }, { 512u, 0x609u }, { 2048u, 0x60bu }, { 0u, 0x300400u },
+    { 1u, 0x100400u }, { 2u, 0x200500u }, { 3u, 0x200500u }, { 5u, 0x200500u },
+    { 6u, 0x200500u }, { 8u, 0x200500u }, { 9u, 0x200500u }, { 11u, 0x200500u },
+    { 12u, 0x200500u }, { 15u, 0x600u }, { 18u, 0x200501u }, { 20u, 0x200501u },
+    { 24u, 0x200502u }, { 28u, 0x200502u }, { 40u, 0x200503u }, { 48u, 0x200504u },
+    { 65536u, 0x610u }, { 32768u, 0x60fu }, { 16384u, 0x60eu }, { 8192u, 0x60du },
 };
-static const int16_t ml_default[53] = {
-    1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
+
+static const seq_entry ml_predefined[64] = {
+    { 3u, 0x600u }, { 4u, 0x400u }, { 5u, 0x200500u }, { 6u, 0x500u },
+    { 8u, 0x500u }, { 9u, 0x500u }, { 11u, 0x500u }, { 13u, 0x600u },
+    { 16u, 0x600u }, { 19u, 0x600u }, { 22u, 0x600u }, { 25u, 0x600u },
+    { 28u, 0x600u }, { 31u, 0x600u }, { 34u, 0x600u }, { 37u, 0x601u },
+    { 41u, 0x601u }, { 47u, 0x602u }, { 59u, 0x603u }, { 83u, 0x604u },
+    { 131u, 0x607u }, { 515u, 0x609u }, { 4u, 0x100400u }, { 5u, 0x400u },
+    { 6u, 0x200500u }, { 7u, 0x500u }, { 9u, 0x200500u }, { 10u, 0x500u },
+    { 12u, 0x600u }, { 15u, 0x600u }, { 18u, 0x600u }, { 21u, 0x600u },
+    { 24u, 0x600u }, { 27u, 0x600u }, { 30u, 0x600u }, { 33u, 0x600u },
+    { 35u, 0x601u }, { 39u, 0x601u }, { 43u, 0x602u }, { 51u, 0x603u },
+    { 67u, 0x604u }, { 99u, 0x605u }, { 259u, 0x608u }, { 4u, 0x200400u },
+    { 4u, 0x300400u }, { 5u, 0x100400u }, { 7u, 0x200500u }, { 8u, 0x200500u },
+    { 10u, 0x200500u }, { 11u, 0x200500u }, { 14u, 0x600u }, { 17u, 0x600u },
+    { 20u, 0x600u }, { 23u, 0x600u }, { 26u, 0x600u }, { 29u, 0x600u },
+    { 32u, 0x600u }, { 65539u, 0x610u }, { 32771u, 0x60fu }, { 16387u, 0x60eu },
+    { 8195u, 0x60du }, { 4099u, 0x60cu }, { 2051u, 0x60bu }, { 1027u, 0x60au },
 };
-static const int16_t of_default[29] = {
-    1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
+
+static const seq_entry of_predefined[32] = {
+    { 1u, 0x500u }, { 64u, 0x406u }, { 512u, 0x509u }, { 32768u, 0x50fu },
+    { 2097152u, 0x515u }, { 8u, 0x503u }, { 128u, 0x407u }, { 4096u, 0x50cu },
+    { 262144u, 0x512u }, { 8388608u, 0x517u }, { 32u, 0x505u }, { 256u, 0x408u },
+    { 16384u, 0x50eu }, { 1048576u, 0x514u }, { 4u, 0x502u }, { 128u, 0x100407u },
+    { 2048u, 0x50bu }, { 131072u, 0x511u }, { 4194304u, 0x516u }, { 16u, 0x504u },
+    { 256u, 0x100408u }, { 8192u, 0x50du }, { 524288u, 0x513u }, { 2u, 0x501u },
+    { 64u, 0x100406u }, { 1024u, 0x50au }, { 65536u, 0x510u }, { 268435456u, 0x51cu },
+    { 134217728u, 0x51bu }, { 67108864u, 0x51au }, { 33554432u, 0x519u }, { 16777216u, 0x518u },
 };
 
 static unsigned highbit(uint32_t value)
@@ -143,10 +194,9 @@ typedef struct {
     uint32_t container;
     unsigned consumed;
     int32_t padding;
-    uint8_t small[8];
 } stream_bits;
 
-static pqr_status stream_init(stream_bits *bits, const uint8_t *data, size_t size)
+static pqr_status stream_init(stream_bits *bits, const uint8_t *data, size_t size, uint8_t *small)
 {
     if (size == 0 || size > MAX_BLOCK_SIZE || data[size - 1] == 0) {
         return PQR_ERR_FORMAT;
@@ -155,10 +205,10 @@ static pqr_status stream_init(stream_bits *bits, const uint8_t *data, size_t siz
     bits->padding = 0;
     bits->start = data;
     if (size < 4) {
-        memset(bits->small, 0, sizeof(bits->small));
-        memcpy(bits->small + 4 - size, data, size);
+        memset(small, 0, 4);
+        memcpy(small + 4 - size, data, size);
         bits->padding = (int32_t)(4 - size) * 8;
-        bits->start = bits->small;
+        bits->start = small;
         size = 4;
     }
     bits->ptr = bits->start + size - 4;
@@ -191,6 +241,13 @@ static inline uint32_t stream_read(stream_bits *bits, unsigned count)
         }
     }
     uint32_t value = (bits->container << bits->consumed) >> (32 - count);
+    bits->consumed += count;
+    return value;
+}
+
+static inline uint32_t stream_take(stream_bits *bits, unsigned count)
+{
+    uint32_t value = (bits->container << (bits->consumed & 31u)) >> 1 >> (31u - count);
     bits->consumed += count;
     return value;
 }
@@ -306,15 +363,7 @@ static pqr_status build_fse(fse_table *table, const int16_t *norm, unsigned symb
         table->entries[u].next = (uint16_t)((state << bits) - size);
     }
     table->log = log;
-    table->valid = true;
     return PQR_OK;
-}
-
-static void build_rle(fse_table *table, uint8_t symbol)
-{
-    table->entries[0] = (fse_entry){ symbol, 0, 0 };
-    table->log = 0;
-    table->valid = true;
 }
 
 static pqr_status read_weights(zstd_workspace *work, const uint8_t *input, size_t size, unsigned *count,
@@ -346,7 +395,7 @@ static pqr_status read_weights(zstd_workspace *work, const uint8_t *input, size_
     size_t used;
     pqr_status status = read_ncount(input + 1, header, work->norm, 15, WEIGHTS_MAX_LOG, &log, &symbols, &used);
     if (status == PQR_OK) {
-        status = build_fse(&work->weights_table, work->norm, symbols, log);
+        status = build_fse(&work->scratch, work->norm, symbols, log);
     }
     if (status != PQR_OK) {
         return status;
@@ -356,7 +405,7 @@ static pqr_status read_weights(zstd_workspace *work, const uint8_t *input, size_
     if (status != PQR_OK) {
         return status;
     }
-    const fse_entry *entries = work->weights_table.entries;
+    const fse_entry *entries = work->scratch.entries;
     uint32_t state1 = back_read(&bits, log);
     uint32_t state2 = back_read(&bits, log);
     unsigned produced = 0;
@@ -426,46 +475,70 @@ static pqr_status build_huffman(zstd_workspace *work, unsigned count)
     return PQR_OK;
 }
 
+static inline uint8_t huf_decode(stream_bits *stream, const huf_entry *table, unsigned shift)
+{
+    if (stream->consumed > shift) {
+        stream_reload(stream);
+    }
+    huf_entry entry = table[(stream->container << (stream->consumed & 31u)) >> shift];
+    stream->consumed += entry.bits;
+    return entry.symbol;
+}
+
+static bool huf_finished(const stream_bits *stream)
+{
+    return stream_remaining(stream) == 0 && stream->consumed <= 32;
+}
+
 static pqr_status decode_huffman_stream(const zstd_workspace *work, const uint8_t *input, size_t size,
                                         uint8_t *out, size_t count)
 {
-    if (size == 0 || size > MAX_BLOCK_SIZE || input[size - 1] == 0) {
-        return PQR_ERR_FORMAT;
-    }
-    uint8_t small[8] = { 0 };
-    const uint8_t *start = input;
-    int32_t padding = 0;
-    if (size < 4) {
-        memcpy(small + 4 - size, input, size);
-        start = small;
-        padding = (int32_t)(4 - size) * 8;
-        size = 4;
-    }
-    const uint8_t *ptr = start + size - 4;
-    uint32_t container = pqr_load32(ptr);
-    unsigned consumed = 8u - highbit(start[size - 1]);
-    unsigned log = work->huffman_log;
-    unsigned limit = 32u - log;
-    unsigned shift = 32u - log;
+    stream_bits stream;
+    uint8_t small[4];
+    pqr_status status = stream_init(&stream, input, size, small);
+    if (status != PQR_OK) return status;
     const huf_entry *table = work->huffman;
+    unsigned shift = 32u - work->huffman_log;
     for (size_t i = 0; i < count; i++) {
-        if (consumed > limit) {
-            size_t back = consumed >> 3;
-            size_t available = (size_t)(ptr - start);
-            if (back > available) back = available;
-            ptr -= back;
-            consumed -= (unsigned)back * 8u;
-            container = pqr_load32(ptr);
-            if (consumed >= 32) {
-                return PQR_ERR_FORMAT;
-            }
-        }
-        huf_entry entry = table[(container << consumed) >> shift];
-        out[i] = entry.symbol;
-        consumed += entry.bits;
+        out[i] = huf_decode(&stream, table, shift);
     }
-    int32_t remaining = (int32_t)(ptr - start) * 8 + 32 - (int32_t)consumed - padding;
-    return remaining == 0 ? PQR_OK : PQR_ERR_FORMAT;
+    return huf_finished(&stream) ? PQR_OK : PQR_ERR_FORMAT;
+}
+
+static pqr_status decode_huffman_pair(const zstd_workspace *work, const uint8_t *data, size_t first_size,
+                                      size_t second_size, uint8_t *first, uint8_t *second, size_t count,
+                                      size_t second_count)
+{
+    stream_bits a;
+    stream_bits b;
+    uint8_t small_a[4];
+    uint8_t small_b[4];
+    pqr_status status = stream_init(&a, data, first_size, small_a);
+    if (status == PQR_OK) status = stream_init(&b, data + first_size, second_size, small_b);
+    if (status != PQR_OK) return status;
+    const huf_entry *table = work->huffman;
+    unsigned shift = 32u - work->huffman_log;
+    size_t shared = count < second_count ? count : second_count;
+    for (size_t i = 0; i < shared; i++) {
+        first[i] = huf_decode(&a, table, shift);
+        second[i] = huf_decode(&b, table, shift);
+    }
+    for (size_t i = shared; i < count; i++) {
+        first[i] = huf_decode(&a, table, shift);
+    }
+    for (size_t i = shared; i < second_count; i++) {
+        second[i] = huf_decode(&b, table, shift);
+    }
+    return huf_finished(&a) && huf_finished(&b) ? PQR_OK : PQR_ERR_FORMAT;
+}
+
+static pqr_status decode_huffman_four(const zstd_workspace *work, const uint8_t *data, const size_t *sizes,
+                                      uint8_t *out, size_t segment, size_t last)
+{
+    pqr_status status = decode_huffman_pair(work, data, sizes[0], sizes[1], out, out + segment, segment, segment);
+    if (status != PQR_OK) return status;
+    data += sizes[0] + sizes[1];
+    return decode_huffman_pair(work, data, sizes[2], sizes[3], out + 2 * segment, out + 3 * segment, segment, last);
 }
 
 static pqr_status decode_literals(zstd_workspace *work, const uint8_t **cursor, const uint8_t *end,
@@ -572,13 +645,7 @@ static pqr_status decode_literals(zstd_workspace *work, const uint8_t **cursor, 
         sizes[3] = data_size - used;
         size_t segment = (regenerated + 3) / 4;
         if (segment * 3 > regenerated) return PQR_ERR_FORMAT;
-        const uint8_t *stream = data + 6;
-        status = PQR_OK;
-        for (unsigned i = 0; i < 4 && status == PQR_OK; i++) {
-            size_t produce = i < 3 ? segment : regenerated - 3 * segment;
-            status = decode_huffman_stream(work, stream, sizes[i], tail + i * segment, produce);
-            stream += sizes[i];
-        }
+        status = decode_huffman_four(work, data + 6, sizes, tail, segment, regenerated - 3 * segment);
     }
     if (status != PQR_OK) {
         return status;
@@ -590,83 +657,250 @@ static pqr_status decode_literals(zstd_workspace *work, const uint8_t **cursor, 
     return PQR_OK;
 }
 
-static pqr_status setup_table(fse_table *table, unsigned mode, const uint8_t **cursor, const uint8_t *end,
-                              const int16_t *defaults, unsigned default_symbols, unsigned default_log,
-                              unsigned max_symbol, unsigned max_log, int16_t *norm)
+static seq_entry sequence_entry(unsigned symbol, const uint32_t *base, const uint8_t *extra, uint8_t bits,
+                                uint16_t next)
+{
+    uint32_t extra_bits = extra ? extra[symbol] : symbol;
+    return (seq_entry){ base ? base[symbol] : 1u << symbol, extra_bits | (uint32_t)bits << 8 | (uint32_t)next << 16 };
+}
+
+static pqr_status setup_table(zstd_workspace *work, seq_table *table, seq_entry *storage, unsigned mode,
+                              const uint8_t **cursor, const uint8_t *end, const seq_entry *predefined,
+                              unsigned predefined_log, const uint32_t *base, const uint8_t *extra,
+                              unsigned max_symbol, unsigned max_log)
 {
     switch (mode) {
     case 0:
-        return build_fse(table, defaults, default_symbols, default_log);
+        table->active = predefined;
+        table->log = predefined_log;
+        return PQR_OK;
     case 1:
-        if (*cursor >= end) return PQR_ERR_FORMAT;
-        if (**cursor > max_symbol) return PQR_ERR_FORMAT;
-        build_rle(table, *(*cursor)++);
+        if (*cursor >= end || **cursor > max_symbol) return PQR_ERR_FORMAT;
+        storage[0] = sequence_entry(*(*cursor)++, base, extra, 0, 0);
+        table->active = storage;
+        table->log = 0;
         return PQR_OK;
     case 2: {
         unsigned log;
         unsigned symbols;
         size_t used;
-        pqr_status status = read_ncount(*cursor, (size_t)(end - *cursor), norm, max_symbol, max_log, &log,
+        pqr_status status = read_ncount(*cursor, (size_t)(end - *cursor), work->norm, max_symbol, max_log, &log,
                                         &symbols, &used);
+        if (status == PQR_OK) {
+            status = build_fse(&work->scratch, work->norm, symbols, log);
+        }
         if (status != PQR_OK) return status;
         *cursor += used;
-        return build_fse(table, norm, symbols, log);
+        for (uint32_t u = 0; u < (1u << log); u++) {
+            fse_entry entry = work->scratch.entries[u];
+            storage[u] = sequence_entry(entry.symbol, base, extra, entry.bits, entry.next);
+        }
+        table->active = storage;
+        table->log = log;
+        return PQR_OK;
     }
     default:
-        return table->valid ? PQR_OK : PQR_ERR_FORMAT;
+        return table->active ? PQR_OK : PQR_ERR_FORMAT;
     }
 }
 
-static void copy_forward(uint8_t *out, const uint8_t *in, size_t length, bool chunked)
+static void copy_forward(uint8_t *out, const uint8_t *in, size_t length)
 {
-    if (chunked) {
-        for (size_t i = 0; i < length; i += 8) {
-            pqr_store32(out + i, pqr_load32(in + i));
-            pqr_store32(out + i + 4, pqr_load32(in + i + 4));
+    size_t i = 0;
+    if (in - out >= 8 || out - in >= 8) {
+        for (; i + 8 <= length; i += 8) {
+            uint32_t low = pqr_load32(in + i);
+            uint32_t high = pqr_load32(in + i + 4);
+            pqr_store32(out + i, low);
+            pqr_store32(out + i + 4, high);
         }
-        return;
     }
-    for (size_t i = 0; i < length; i++) {
+    for (; i < length; i++) {
         out[i] = in[i];
     }
 }
 
-static uint32_t resolve_offset(uint32_t *repeat, uint32_t value, uint32_t literal_length)
+static void copy_match_bounded(uint8_t *out, size_t offset, size_t length, ptrdiff_t room)
 {
-    if (value > 3) {
-        uint32_t offset = value - 3;
-        repeat[2] = repeat[1];
-        repeat[1] = repeat[0];
-        repeat[0] = offset;
-        return offset;
+    size_t bulk = 0;
+    if (room >= (ptrdiff_t)length + 8) {
+        bulk = length;
+    } else if (length > 8) {
+        bulk = length - 8;
     }
-    uint32_t index = value - 1 + (literal_length == 0 ? 1 : 0);
-    if (index == 0) {
-        return repeat[0];
+    pqr_copy_match(out, offset, bulk);
+    copy_forward(out + bulk, out + bulk - offset, length - bulk);
+}
+
+#define SEQUENCE_BATCH 32u
+
+typedef struct {
+    uint32_t literal_length;
+    uint32_t match_length;
+    uint32_t offset;
+} sequence;
+
+typedef struct {
+    const seq_entry *ll_table;
+    const seq_entry *ml_table;
+    const seq_entry *of_table;
+    uint32_t ll_state;
+    uint32_t ml_state;
+    uint32_t of_state;
+    uint32_t repeat[3];
+    unsigned last_state_bits;
+} sequence_decoder;
+
+typedef struct {
+    uint8_t *op;
+    const uint8_t *literals;
+    const uint8_t *literal_end;
+    uint8_t *output_end;
+    const uint8_t *frame_start;
+    bool in_output;
+} sequence_output;
+
+static void decode_sequences(sequence_decoder *decoder, stream_bits *stream, sequence *out, uint32_t count)
+{
+    stream_bits bits = *stream;
+    const seq_entry *ll_table = decoder->ll_table;
+    const seq_entry *ml_table = decoder->ml_table;
+    const seq_entry *of_table = decoder->of_table;
+    uint32_t ll_state = decoder->ll_state;
+    uint32_t ml_state = decoder->ml_state;
+    uint32_t of_state = decoder->of_state;
+    uint32_t rep0 = decoder->repeat[0];
+    uint32_t rep1 = decoder->repeat[1];
+    uint32_t rep2 = decoder->repeat[2];
+    seq_entry ll = { 0, 0 };
+    seq_entry ml = { 0, 0 };
+    seq_entry of = { 0, 0 };
+    for (sequence *end = out + count; out < end; out++) {
+        ll = ll_table[ll_state];
+        ml = ml_table[ml_state];
+        of = of_table[of_state];
+        unsigned of_extra = of.meta & 0xFFu;
+        unsigned ml_extra = ml.meta & 0xFFu;
+        unsigned ll_extra = ll.meta & 0xFFu;
+        unsigned extra_total = of_extra + ml_extra + ll_extra;
+        if (bits.consumed + extra_total > 32) stream_reload(&bits);
+        uint32_t offset_value;
+        uint32_t match_length;
+        uint32_t literal_length;
+        if (extra_total <= 25) {
+            offset_value = of.base;
+            match_length = ml.base;
+            literal_length = ll.base;
+            if (of_extra) offset_value += stream_take(&bits, of_extra);
+            if (ml_extra) match_length += stream_take(&bits, ml_extra);
+            if (ll_extra) literal_length += stream_take(&bits, ll_extra);
+        } else {
+            offset_value = of.base + stream_read_long(&bits, of_extra);
+            match_length = ml.base + stream_read(&bits, ml_extra);
+            literal_length = ll.base + stream_read(&bits, ll_extra);
+        }
+        if (offset_value > 3) {
+            rep2 = rep1;
+            rep1 = rep0;
+            rep0 = offset_value - 3;
+        } else {
+            uint32_t index = offset_value - 1 + (literal_length == 0 ? 1 : 0);
+            if (index != 0) {
+                uint32_t chosen = index == 1 ? rep1 : index == 2 ? rep2 : rep0 - 1;
+                if (index != 1) rep2 = rep1;
+                rep1 = rep0;
+                rep0 = chosen;
+            }
+        }
+        out->literal_length = literal_length;
+        out->match_length = match_length;
+        out->offset = rep0;
+        unsigned ll_state_bits = (ll.meta >> 8) & 0xFFu;
+        unsigned ml_state_bits = (ml.meta >> 8) & 0xFFu;
+        unsigned of_state_bits = (of.meta >> 8) & 0xFFu;
+        if (bits.consumed + ll_state_bits + ml_state_bits > 32) stream_reload(&bits);
+        ll_state = ll.meta >> 16;
+        ml_state = ml.meta >> 16;
+        of_state = of.meta >> 16;
+        if (ll_state_bits) ll_state += stream_take(&bits, ll_state_bits);
+        if (ml_state_bits) ml_state += stream_take(&bits, ml_state_bits);
+        if (bits.consumed + of_state_bits > 32) stream_reload(&bits);
+        if (of_state_bits) of_state += stream_take(&bits, of_state_bits);
     }
-    uint32_t offset = index == 3 ? repeat[0] - 1 : repeat[index];
-    if (index != 1) {
-        repeat[2] = repeat[1];
+    decoder->ll_state = ll_state;
+    decoder->ml_state = ml_state;
+    decoder->of_state = of_state;
+    decoder->repeat[0] = rep0;
+    decoder->repeat[1] = rep1;
+    decoder->repeat[2] = rep2;
+    decoder->last_state_bits = ((ll.meta >> 8) & 0xFFu) + ((ml.meta >> 8) & 0xFFu) + ((of.meta >> 8) & 0xFFu);
+    *stream = bits;
+}
+
+static pqr_status execute_sequences(sequence_output *output, const sequence *sequences, uint32_t count)
+{
+    uint8_t *op = output->op;
+    const uint8_t *literals = output->literals;
+    const uint8_t *literal_end = output->literal_end;
+    uint8_t *output_end = output->output_end;
+    const uint8_t *frame_start = output->frame_start;
+    bool in_output = output->in_output;
+    for (const sequence *end = sequences + count; sequences < end; sequences++) {
+        uint32_t literal_length = sequences->literal_length;
+        uint32_t match_length = sequences->match_length;
+        uint32_t offset = sequences->offset;
+        ptrdiff_t headroom = in_output ? literals - op : output_end - op;
+        uint8_t *match;
+        if (literal_length <= 16 && match_length <= 16 && offset >= 4 && headroom >= 32
+            && literal_end - literals >= 16) {
+            match = op + literal_length;
+            if (offset > (size_t)(match - frame_start)) {
+                return PQR_ERR_FORMAT;
+            }
+            pqr_copy8(op, literals);
+            if (literal_length > 8) pqr_copy8(op + 8, literals + 8);
+            if (offset >= 8) {
+                pqr_copy8(match, match - offset);
+                if (match_length > 8) pqr_copy8(match + 8, match + 8 - offset);
+            } else {
+                pqr_copy16_trailing(match, match - offset);
+            }
+        } else {
+            if ((size_t)(literal_end - literals) < literal_length
+                || (size_t)(output_end - op) < (size_t)literal_length + match_length) {
+                return PQR_ERR_FORMAT;
+            }
+            match = op + literal_length;
+            if (offset == 0 || offset > (size_t)(match - frame_start)) {
+                return PQR_ERR_FORMAT;
+            }
+            if (in_output) {
+                copy_forward(op, literals, literal_length);
+            } else {
+                memcpy(op, literals, literal_length);
+            }
+            copy_match_bounded(match, offset, match_length, in_output ? headroom : output_end - match);
+        }
+        op = match + match_length;
+        literals += literal_length;
     }
-    repeat[1] = repeat[0];
-    repeat[0] = offset;
-    return offset;
+    output->op = op;
+    output->literals = literals;
+    return PQR_OK;
 }
 
 static pqr_status decode_block(zstd_workspace *work, const uint8_t *ip, size_t size, uint8_t *frame_start,
                                uint8_t **cursor, uint8_t *output_end)
 {
     const uint8_t *end = ip + size;
-    uint8_t *op = *cursor;
-    const uint8_t *literals;
+    sequence_output output = { .op = *cursor, .output_end = output_end, .frame_start = frame_start };
     size_t literal_size;
-    bool in_output;
-    pqr_status status = decode_literals(work, &ip, end, output_end, (size_t)(output_end - op), &literals,
-                                        &literal_size, &in_output);
+    pqr_status status = decode_literals(work, &ip, end, output_end, (size_t)(output_end - output.op),
+                                        &output.literals, &literal_size, &output.in_output);
     if (status != PQR_OK) {
         return status;
     }
-    const uint8_t *literal_end = literals + literal_size;
+    output.literal_end = output.literals + literal_size;
     if (ip >= end) {
         return PQR_ERR_FORMAT;
     }
@@ -685,78 +919,63 @@ static pqr_status decode_block(zstd_workspace *work, const uint8_t *ip, size_t s
         if (ip >= end) return PQR_ERR_FORMAT;
         uint8_t modes = *ip++;
         if (modes & 3u) return PQR_ERR_FORMAT;
-        status = setup_table(&work->literal_lengths, modes >> 6, &ip, end, ll_default, 36, 6, LL_MAX_SYMBOL,
-                             LL_MAX_LOG, work->norm);
+        status = setup_table(work, &work->literal_lengths, work->literal_length_entries, modes >> 6, &ip, end,
+                             ll_predefined, 6, ll_base, ll_bits, LL_MAX_SYMBOL, LL_MAX_LOG);
         if (status == PQR_OK) {
-            status = setup_table(&work->offsets, (modes >> 4) & 3u, &ip, end, of_default, 29, 5, OF_MAX_SYMBOL,
-                                 OF_MAX_LOG, work->norm);
+            status = setup_table(work, &work->offsets, work->offset_entries, (modes >> 4) & 3u, &ip, end,
+                                 of_predefined, 5, NULL, NULL, OF_MAX_SYMBOL, OF_MAX_LOG);
         }
         if (status == PQR_OK) {
-            status = setup_table(&work->match_lengths, (modes >> 2) & 3u, &ip, end, ml_default, 53, 6,
-                                 ML_MAX_SYMBOL, ML_MAX_LOG, work->norm);
+            status = setup_table(work, &work->match_lengths, work->match_length_entries, (modes >> 2) & 3u, &ip,
+                                 end, ml_predefined, 6, ml_base, ml_bits, ML_MAX_SYMBOL, ML_MAX_LOG);
         }
         if (status != PQR_OK) {
             return status;
         }
         stream_bits bits;
-        status = stream_init(&bits, ip, (size_t)(end - ip));
+        uint8_t small[4];
+        status = stream_init(&bits, ip, (size_t)(end - ip), small);
         if (status != PQR_OK) {
             return status;
         }
-        const fse_entry *ll_table = work->literal_lengths.entries;
-        const fse_entry *of_table = work->offsets.entries;
-        const fse_entry *ml_table = work->match_lengths.entries;
-        uint32_t ll_state = stream_read(&bits, work->literal_lengths.log);
-        uint32_t of_state = stream_read(&bits, work->offsets.log);
-        uint32_t ml_state = stream_read(&bits, work->match_lengths.log);
-        for (uint32_t i = 0; i < sequences; i++) {
-            unsigned of_code = of_table[of_state].symbol;
-            unsigned ml_code = ml_table[ml_state].symbol;
-            unsigned ll_code = ll_table[ll_state].symbol;
-            if (of_code > OF_MAX_SYMBOL || ml_code > ML_MAX_SYMBOL || ll_code > LL_MAX_SYMBOL) {
-                return PQR_ERR_FORMAT;
-            }
-            uint32_t offset_value = (1u << of_code) + stream_read_long(&bits, of_code);
-            uint32_t match_length = ml_base[ml_code] + stream_read(&bits, ml_bits[ml_code]);
-            uint32_t literal_length = ll_base[ll_code] + stream_read(&bits, ll_bits[ll_code]);
-            uint32_t offset = resolve_offset(work->repeat, offset_value, literal_length);
-
-            if ((size_t)(literal_end - literals) < literal_length
-                || (size_t)(output_end - op) < (size_t)literal_length + match_length) {
-                return PQR_ERR_FORMAT;
-            }
-            bool literal_gap = !in_output || (size_t)(literals - op) >= 16;
-            copy_forward(op, literals, literal_length, literal_gap);
-            op += literal_length;
-            literals += literal_length;
-            if (offset == 0 || offset > (size_t)(op - frame_start)) {
-                return PQR_ERR_FORMAT;
-            }
-            if (!in_output || (size_t)(literals - (op + match_length)) >= 8) {
-                pqr_copy_match(op, offset, match_length);
-            } else {
-                copy_forward(op, op - offset, match_length, false);
-            }
-            op += match_length;
-
-            if (i + 1 < sequences) {
-                ll_state = ll_table[ll_state].next + stream_read(&bits, ll_table[ll_state].bits);
-                ml_state = ml_table[ml_state].next + stream_read(&bits, ml_table[ml_state].bits);
-                of_state = of_table[of_state].next + stream_read(&bits, of_table[of_state].bits);
+        sequence_decoder decoder = {
+            .ll_table = work->literal_lengths.active,
+            .ml_table = work->match_lengths.active,
+            .of_table = work->offsets.active,
+            .repeat = { work->repeat[0], work->repeat[1], work->repeat[2] },
+        };
+        decoder.ll_state = stream_read(&bits, work->literal_lengths.log);
+        decoder.of_state = stream_read(&bits, work->offsets.log);
+        decoder.ml_state = stream_read(&bits, work->match_lengths.log);
+        sequence batch[SEQUENCE_BATCH];
+        for (uint32_t remaining = sequences; remaining > 0;) {
+            uint32_t count = remaining < SEQUENCE_BATCH ? remaining : SEQUENCE_BATCH;
+            remaining -= count;
+            decode_sequences(&decoder, &bits, batch, count);
+            status = execute_sequences(&output, batch, count);
+            if (status != PQR_OK) {
+                return status;
             }
         }
-        if (stream_remaining(&bits) != 0) {
+        work->repeat[0] = decoder.repeat[0];
+        work->repeat[1] = decoder.repeat[1];
+        work->repeat[2] = decoder.repeat[2];
+        if (stream_remaining(&bits) + (int32_t)decoder.last_state_bits != 0) {
             return PQR_ERR_FORMAT;
         }
     } else if (ip != end) {
         return PQR_ERR_FORMAT;
     }
-    size_t rest = (size_t)(literal_end - literals);
-    if ((size_t)(output_end - op) < rest) {
+    size_t rest = (size_t)(output.literal_end - output.literals);
+    if ((size_t)(output_end - output.op) < rest) {
         return PQR_ERR_FORMAT;
     }
-    memmove(op, literals, rest);
-    *cursor = op + rest;
+    if (output.in_output) {
+        copy_forward(output.op, output.literals, rest);
+    } else {
+        memcpy(output.op, output.literals, rest);
+    }
+    *cursor = output.op + rest;
     return PQR_OK;
 }
 
@@ -807,9 +1026,9 @@ pqr_status pqr_zstd_decompress(const uint8_t *input, size_t input_length, uint8_
         work->repeat[1] = 4;
         work->repeat[2] = 8;
         work->huffman_valid = false;
-        work->literal_lengths.valid = false;
-        work->offsets.valid = false;
-        work->match_lengths.valid = false;
+        work->literal_lengths.active = NULL;
+        work->offsets.active = NULL;
+        work->match_lengths.active = NULL;
         for (;;) {
             if (end - ip < 3) return PQR_ERR_FORMAT;
             uint32_t block = (uint32_t)ip[0] | (uint32_t)ip[1] << 8 | (uint32_t)ip[2] << 16;

@@ -10,13 +10,14 @@ idf_component_register(
         "src/pqw_writer.c"
         "src/pqr_codec.c"
         "src/pqr_column.c"
+        "src/pqr_inflate.c"
         "src/pqr_reader.c"
+        "src/pqr_rle.c"
         "src/pqr_stdio.c"
         "src/pqr_thrift.c"
         "src/pqr_zstd.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "src"
-    PRIV_REQUIRES esp_rom
     LDFRAGMENTS "linker.lf"
 )
 

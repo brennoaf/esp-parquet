@@ -4,6 +4,7 @@ entries:
     if PARQUET_HOT_PATH_IN_IRAM = y:
         pqr_column (noflash)
         pqr_codec (noflash)
+        pqr_inflate (noflash)
         pqr_zstd (noflash)
         pqw_column (noflash)
         pqw_snappy (noflash)

@@ -1,6 +1,5 @@
 #include <string.h>
 
-#include "miniz.h"
 #include "pqr_internal.h"
 
 #define GZIP_HEADER_SIZE 10u
@@ -46,27 +45,46 @@ pqr_status pqr_snappy_decompress(const uint8_t *input, size_t input_length, uint
     uint8_t *op = output;
     uint8_t *op_end = output + output_length;
     while (ip < end) {
-        if (end - ip >= SNAPPY_FAST_INPUT && op_end - op >= SNAPPY_FAST_OUTPUT) {
-            uint8_t fast = *ip;
-            unsigned kind = fast & 3u;
-            if (kind == 0 && fast < (16u << 2)) {
+        while ((size_t)(end - ip) >= SNAPPY_FAST_INPUT && (size_t)(op_end - op) >= SNAPPY_FAST_OUTPUT) {
+            uint32_t fast = *ip;
+            uint32_t kind = fast & 3u;
+            if (kind == 0) {
+                if (fast >= (16u << 2)) break;
                 size_t length = (size_t)(fast >> 2) + 1;
-                copy_chunks(op, ip + 1, 16);
+                pqr_copy8(op, ip + 1);
+                if (length > 8) pqr_copy8(op + 8, ip + 9);
                 ip += 1 + length;
                 op += length;
                 continue;
             }
-            if (kind == 1 || kind == 2) {
-                size_t length = kind == 1 ? ((fast >> 2) & 7u) + 4 : (size_t)(fast >> 2) + 1;
-                size_t offset = kind == 1 ? ((size_t)(fast >> 5) << 8) | ip[1] : (size_t)ip[1] | (size_t)ip[2] << 8;
-                if (offset == 0 || offset > (size_t)(op - output)) {
-                    return PQR_ERR_FORMAT;
-                }
-                ip += kind == 1 ? 2 : 3;
-                pqr_copy_match(op, offset, length);
-                op += length;
-                continue;
+            size_t length;
+            size_t offset;
+            if (kind == 1) {
+                length = ((fast >> 2) & 7u) + 4;
+                offset = ((size_t)(fast >> 5) << 8) | ip[1];
+                ip += 2;
+            } else if (kind == 2) {
+                length = (size_t)(fast >> 2) + 1;
+                offset = (size_t)ip[1] | (size_t)ip[2] << 8;
+                ip += 3;
+            } else {
+                break;
             }
+            if (offset - 1 >= (size_t)(op - output)) {
+                return PQR_ERR_FORMAT;
+            }
+            if (offset >= 8 && length <= 16) {
+                pqr_copy8(op, op - offset);
+                if (length > 8) pqr_copy8(op + 8, op + 8 - offset);
+            } else if (offset >= 4 && length <= 16) {
+                pqr_copy16_trailing(op, op - offset);
+            } else {
+                pqr_copy_match(op, offset, length);
+            }
+            op += length;
+        }
+        if (ip >= end) {
+            break;
         }
         uint8_t tag = *ip++;
         size_t length;
@@ -229,37 +247,37 @@ static pqr_status skip_gzip_header(const uint8_t **ip, const uint8_t *end)
     return PQR_OK;
 }
 
-static pqr_status inflate_stream(tinfl_decompressor *state, const uint8_t **ip, const uint8_t *end, uint8_t *output,
-                                 size_t *written, size_t output_length, uint32_t flags)
+static pqr_status inflate_member(const uint8_t **ip, const uint8_t *end, uint8_t *output, size_t *written,
+                                 size_t output_length, void *workspace)
 {
-    tinfl_init(state);
-    size_t in_size = (size_t)(end - *ip);
-    size_t out_size = output_length - *written;
-    tinfl_status status = tinfl_decompress(state, *ip, &in_size, output, output + *written, &out_size,
-                                           flags | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
-    if (status != TINFL_STATUS_DONE) {
-        return PQR_ERR_FORMAT;
+    size_t consumed = 0;
+    size_t produced = 0;
+    pqr_status status = pqr_inflate(*ip, (size_t)(end - *ip), &consumed, output + *written, output_length - *written,
+                                    &produced, workspace);
+    if (status != PQR_OK) {
+        return status;
     }
-    *ip += in_size;
-    *written += out_size;
+    *ip += consumed;
+    *written += produced;
     return PQR_OK;
 }
 
 static pqr_status gzip_decompress(const uint8_t *input, size_t input_length, uint8_t *output, size_t output_length,
-                                  tinfl_decompressor *state)
+                                  void *workspace)
 {
     const uint8_t *ip = input;
     const uint8_t *end = input + input_length;
     size_t written = 0;
     if (input_length >= 2 && input[0] == 0x78 && ((input[0] << 8 | input[1]) % 31) == 0) {
-        pqr_status status = inflate_stream(state, &ip, end, output, &written, output_length,
-                                           TINFL_FLAG_PARSE_ZLIB_HEADER);
-        return status == PQR_OK && written == output_length ? PQR_OK : PQR_ERR_FORMAT;
+        if (input[1] & 0x20u) return PQR_ERR_UNSUPPORTED;
+        ip += 2;
+        pqr_status status = inflate_member(&ip, end, output, &written, output_length, workspace);
+        return status == PQR_OK && written == output_length && end - ip >= 4 ? PQR_OK : PQR_ERR_FORMAT;
     }
     for (;;) {
         pqr_status status = skip_gzip_header(&ip, end);
         if (status == PQR_OK) {
-            status = inflate_stream(state, &ip, end, output, &written, output_length, 0);
+            status = inflate_member(&ip, end, output, &written, output_length, workspace);
         }
         if (status != PQR_OK) {
             return status;
@@ -284,7 +302,7 @@ static pqr_status gzip_decompress(const uint8_t *input, size_t input_length, uin
 size_t pqr_codec_workspace(pqr_codec codec)
 {
     switch (codec) {
-    case PQR_CODEC_GZIP: return sizeof(tinfl_decompressor);
+    case PQR_CODEC_GZIP: return pqr_inflate_workspace();
     case PQR_CODEC_ZSTD: return pqr_zstd_workspace();
     default: return 0;
     }

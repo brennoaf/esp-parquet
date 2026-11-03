@@ -2,9 +2,11 @@
 
 #include "pqr_internal.h"
 #include "pqr_reader.h"
+#include "pqr_rle.h"
 
 #define HEADER_WINDOW 256u
 #define INDEX_BATCH 128u
+#define DELTA_CHUNK 32u
 #define PAGE_DATA 0
 #define PAGE_INDEX 1
 #define PAGE_DICTIONARY 2
@@ -27,20 +29,8 @@ typedef struct {
 } page_header;
 
 typedef struct {
-    const uint8_t *pos;
-    const uint8_t *end;
-    unsigned width;
-    uint32_t mask;
-    uint32_t repeat;
-    uint32_t value;
-    uint32_t literal;
-    const uint8_t *literal_data;
-    uint32_t literal_bit;
-} rle_decoder;
-
-typedef struct {
     bool packed;
-    rle_decoder rle;
+    pqr_rle rle;
     const uint8_t *data;
     size_t bit;
     size_t bit_end;
@@ -63,6 +53,9 @@ typedef struct {
     const uint8_t *data;
     uint32_t bit;
     unsigned width;
+    uint32_t unpacked[DELTA_CHUNK];
+    uint32_t unpacked_index;
+    uint32_t unpacked_count;
 } delta_decoder;
 
 typedef enum {
@@ -98,7 +91,7 @@ struct pqr_column {
     const uint8_t *values;
     const uint8_t *values_end;
     size_t bit;
-    rle_decoder indices;
+    pqr_rle indices;
     delta_decoder delta;
     const uint8_t *split_base;
     uint32_t split_count;
@@ -107,6 +100,14 @@ struct pqr_column {
     uint32_t item_count;
     uint32_t item_index;
 };
+
+static void copy_chunks(uint8_t *out, const uint8_t *in, size_t length)
+{
+    for (size_t i = 0; i < length; i += 8) {
+        pqr_store32(out + i, pqr_load32(in + i));
+        pqr_store32(out + i + 4, pqr_load32(in + i + 4));
+    }
+}
 
 static size_t align8(size_t value)
 {
@@ -172,131 +173,6 @@ static uint64_t read_varint(const uint8_t **cursor, const uint8_t *end, bool *ok
     return 0;
 }
 
-static void rle_init(rle_decoder *rle, const uint8_t *pos, const uint8_t *end, unsigned width)
-{
-    memset(rle, 0, sizeof(*rle));
-    rle->pos = pos;
-    rle->end = end;
-    rle->width = width;
-    rle->mask = width >= 32 ? UINT32_MAX : (1u << width) - 1u;
-}
-
-static bool rle_next_run(rle_decoder *rle)
-{
-    while (rle->pos < rle->end) {
-        bool ok = true;
-        uint64_t header = read_varint(&rle->pos, rle->end, &ok);
-        if (!ok) {
-            return false;
-        }
-        if (header & 1u) {
-            uint64_t count = (header >> 1) * 8;
-            size_t bytes = (size_t)(header >> 1) * rle->width;
-            size_t available = (size_t)(rle->end - rle->pos);
-            if (bytes > available) {
-                bytes = available;
-                count = rle->width == 0 ? count : (uint64_t)available * 8 / rle->width;
-            }
-            if (count == 0) {
-                continue;
-            }
-            rle->literal = count > UINT32_MAX ? UINT32_MAX : (uint32_t)count;
-            rle->literal_data = rle->pos;
-            rle->literal_bit = 0;
-            rle->pos += bytes;
-            return true;
-        }
-        uint64_t count = header >> 1;
-        size_t bytes = (rle->width + 7u) / 8u;
-        if ((size_t)(rle->end - rle->pos) < bytes) {
-            return false;
-        }
-        uint32_t value = 0;
-        for (size_t i = 0; i < bytes; i++) {
-            value |= (uint32_t)rle->pos[i] << (8 * i);
-        }
-        rle->pos += bytes;
-        if (count == 0) {
-            continue;
-        }
-        rle->repeat = count > UINT32_MAX ? UINT32_MAX : (uint32_t)count;
-        rle->value = value;
-        return true;
-    }
-    return false;
-}
-
-static inline uint32_t extract_bits(const uint8_t *data, uint32_t bit, unsigned width, uint32_t mask)
-{
-    if (width <= 25) {
-        return (pqr_load32(data + (bit >> 3)) >> (bit & 7u)) & mask;
-    }
-    return (uint32_t)(pqr_load64(data + (bit >> 3)) >> (bit & 7u)) & mask;
-}
-
-static inline uint32_t rle_literal_value(rle_decoder *rle)
-{
-    uint32_t bit = rle->literal_bit;
-    rle->literal_bit = bit + rle->width;
-    return extract_bits(rle->literal_data, bit, rle->width, rle->mask);
-}
-
-static size_t rle_read32(rle_decoder *rle, uint32_t *out, size_t count)
-{
-    size_t done = 0;
-    while (done < count) {
-        if (rle->repeat > 0) {
-            size_t take_count = count - done < rle->repeat ? count - done : rle->repeat;
-            uint32_t value = rle->value;
-            for (size_t i = 0; i < take_count; i++) out[done + i] = value;
-            rle->repeat -= (uint32_t)take_count;
-            done += take_count;
-            continue;
-        }
-        if (rle->literal > 0) {
-            size_t take_count = count - done < rle->literal ? count - done : rle->literal;
-            if (rle->width == 0) {
-                memset(out + done, 0, take_count * sizeof(uint32_t));
-            } else {
-                for (size_t i = 0; i < take_count; i++) out[done + i] = rle_literal_value(rle);
-            }
-            rle->literal -= (uint32_t)take_count;
-            done += take_count;
-            continue;
-        }
-        if (!rle_next_run(rle)) {
-            break;
-        }
-    }
-    return done;
-}
-
-static size_t rle_read16(rle_decoder *rle, uint16_t *out, size_t count)
-{
-    size_t done = 0;
-    while (done < count) {
-        if (rle->repeat > 0) {
-            size_t take_count = count - done < rle->repeat ? count - done : rle->repeat;
-            uint16_t value = (uint16_t)rle->value;
-            for (size_t i = 0; i < take_count; i++) out[done + i] = value;
-            rle->repeat -= (uint32_t)take_count;
-            done += take_count;
-            continue;
-        }
-        if (rle->literal > 0) {
-            size_t take_count = count - done < rle->literal ? count - done : rle->literal;
-            for (size_t i = 0; i < take_count; i++) out[done + i] = (uint16_t)rle_literal_value(rle);
-            rle->literal -= (uint32_t)take_count;
-            done += take_count;
-            continue;
-        }
-        if (!rle_next_run(rle)) {
-            break;
-        }
-    }
-    return done;
-}
-
 static pqr_status levels_init(level_decoder *levels, int32_t encoding, unsigned width, uint32_t count,
                               const uint8_t **cursor, const uint8_t *end, bool length_prefixed)
 {
@@ -323,24 +199,28 @@ static pqr_status levels_init(level_decoder *levels, int32_t encoding, unsigned 
         if ((size_t)(end - start) < length) return PQR_ERR_FORMAT;
         stop = start + length;
     }
-    rle_init(&levels->rle, start, stop, width);
+    pqr_rle_init(&levels->rle, start, stop, width);
     *cursor = stop;
     return PQR_OK;
 }
 
-static size_t levels_read(level_decoder *levels, uint16_t *out, size_t count)
+static size_t levels_read(level_decoder *levels, uint16_t *out, size_t count, uint16_t present_level,
+                          size_t *present)
 {
     if (!levels->packed) {
-        return rle_read16(&levels->rle, out, count);
+        return pqr_rle_read_levels(&levels->rle, out, count, present_level, present);
     }
     size_t done = 0;
+    size_t defined = 0;
     for (; done < count && levels->bit + levels->width <= levels->bit_end; done++) {
         uint16_t value = 0;
         for (unsigned i = 0; i < levels->width; i++, levels->bit++) {
             value = (uint16_t)(value << 1 | ((levels->data[levels->bit >> 3] >> (7 - (levels->bit & 7u))) & 1u));
         }
         out[done] = value;
+        defined += value == present_level;
     }
+    *present += defined;
     return done;
 }
 
@@ -395,6 +275,8 @@ static pqr_status delta_next_miniblock(delta_decoder *delta)
     delta->width = width;
     delta->bit = 0;
     delta->left = delta->per_miniblock;
+    delta->unpacked_index = 0;
+    delta->unpacked_count = 0;
     return PQR_OK;
 }
 
@@ -448,20 +330,48 @@ static pqr_status delta_read(delta_decoder *delta, void *out, size_t count, bool
         if (take_count > delta->remaining) take_count = (size_t)delta->remaining;
         uint64_t last = delta->last;
         uint64_t min_delta = delta->min_delta;
-        if (narrow && delta->width <= 25) {
-            uint32_t current = (uint32_t)last;
-            uint32_t step = (uint32_t)min_delta;
-            unsigned width = delta->width;
-            uint32_t mask = width == 0 ? 0 : (1u << width) - 1u;
-            uint32_t bit = delta->bit;
-            const uint8_t *data = delta->data;
-            for (size_t k = 0; k < take_count; k++) {
-                current += step + (width ? (pqr_load32(data + (bit >> 3)) >> (bit & 7u)) & mask : 0);
-                bit += width;
-                out32[i + k] = (int32_t)current;
+        if (delta->width == 0) {
+            if (narrow) {
+                uint32_t current = (uint32_t)last;
+                uint32_t step = (uint32_t)min_delta;
+                for (size_t k = 0; k < take_count; k++) {
+                    current += step;
+                    out32[i + k] = (int32_t)current;
+                }
+                last = current;
+            } else {
+                for (size_t k = 0; k < take_count; k++) {
+                    last += min_delta;
+                    out64[i + k] = (int64_t)last;
+                }
             }
-            delta->bit = bit;
-            last = current;
+        } else if (delta->width <= 32) {
+            if (delta->unpacked_index == delta->unpacked_count) {
+                pqr_unpack(delta->data + (delta->bit >> 3), delta->width, delta->unpacked,
+                           DELTA_CHUNK / PQR_RLE_GROUP);
+                delta->bit += DELTA_CHUNK * delta->width;
+                delta->unpacked_index = 0;
+                delta->unpacked_count = DELTA_CHUNK;
+            }
+            if (take_count > delta->unpacked_count - delta->unpacked_index) {
+                take_count = delta->unpacked_count - delta->unpacked_index;
+            }
+            const uint32_t *source = delta->unpacked + delta->unpacked_index;
+            if (narrow) {
+                uint32_t current = (uint32_t)last;
+                uint32_t step = (uint32_t)min_delta;
+                for (size_t k = 0; k < take_count; k++) {
+                    current += step + source[k];
+                    out32[i + k] = (int32_t)current;
+                }
+                last = current;
+            } else {
+                for (size_t k = 0; k < take_count; k++) {
+                    last += min_delta + source[k];
+                    out64[i + k] = (int64_t)last;
+                }
+            }
+            delta->unpacked_index += (uint32_t)take_count;
         } else if (narrow) {
             for (size_t k = 0; k < take_count; k++) {
                 last += min_delta + delta_extract(delta);
@@ -547,8 +457,8 @@ static pqr_status materialize_delta_bytes(pqr_column *column, size_t *top, const
     for (uint32_t i = 0; i < count; i++) {
         size_t prefix = (size_t)prefixes[i];
         size_t suffix = (size_t)suffixes[i];
-        memmove(out, last.data, prefix);
-        memcpy(out + prefix, cursor, suffix);
+        copy_chunks(out, last.data, prefix);
+        copy_chunks(out + prefix, cursor, suffix);
         cursor += suffix;
         items[i] = (pqr_bytes){ out, (uint32_t)(prefix + suffix) };
         last = items[i];
@@ -737,22 +647,22 @@ static pqr_status setup_values(pqr_column *column, int32_t encoding, const uint8
     case PQR_ENCODING_RLE_DICTIONARY: {
         column->kind = VALUES_DICTIONARY;
         if (start >= end) {
-            rle_init(&column->indices, start, start, 0);
+            pqr_rle_init(&column->indices, start, start, 0);
             return PQR_OK;
         }
         unsigned width = start[0];
         if (!column->has_dictionary || width > 32) return PQR_ERR_FORMAT;
-        rle_init(&column->indices, start + 1, end, width);
+        pqr_rle_init(&column->indices, start + 1, end, width);
         return PQR_OK;
     }
     case PQR_ENCODING_RLE: {
         if (type != PQR_BOOLEAN) return PQR_ERR_UNSUPPORTED;
         column->kind = VALUES_RLE_BOOLEAN;
-        rle_init(&column->indices, start, start, 1);
+        pqr_rle_init(&column->indices, start, start, 1);
         if (end - start < 4) return start == end ? PQR_OK : PQR_ERR_FORMAT;
         uint32_t length = pqr_load32(start);
         if ((size_t)(end - start - 4) < length) return PQR_ERR_FORMAT;
-        rle_init(&column->indices, start + 4, start + 4 + length, 1);
+        pqr_rle_init(&column->indices, start + 4, start + 4 + length, 1);
         column->kind = VALUES_RLE_BOOLEAN;
         return PQR_OK;
     }
@@ -815,10 +725,10 @@ static pqr_status setup_data_page(pqr_column *column, const page_header *header,
         size_t rep_length = (size_t)header->repetition_length;
         size_t def_length = (size_t)header->definition_length;
         if (rep_length + def_length > length) return PQR_ERR_FORMAT;
-        rle_init(&column->repetition.rle, cursor, cursor + rep_length, rep_width);
+        pqr_rle_init(&column->repetition.rle, cursor, cursor + rep_length, rep_width);
         column->repetition.packed = false;
         cursor += rep_length;
-        rle_init(&column->definition.rle, cursor, cursor + def_length, def_width);
+        pqr_rle_init(&column->definition.rle, cursor, cursor + def_length, def_width);
         column->definition.packed = false;
         cursor += def_length;
     } else {
@@ -877,40 +787,79 @@ static pqr_status next_data_page(pqr_column *column, bool *finished)
     return PQR_OK;
 }
 
+static void gather_dictionary(const pqr_column *column, uint8_t *out, const uint32_t *indices, size_t count)
+{
+    size_t width = column->width;
+    const uint8_t *values = column->dictionary_values;
+    switch (column->info->type) {
+    case PQR_BYTE_ARRAY: {
+        pqr_bytes *target = (pqr_bytes *)(void *)out;
+        for (size_t i = 0; i < count; i++) target[i] = column->dictionary_items[indices[i]];
+        return;
+    }
+    case PQR_FIXED_LEN_BYTE_ARRAY: {
+        pqr_bytes *target = (pqr_bytes *)(void *)out;
+        for (size_t i = 0; i < count; i++) target[i] = (pqr_bytes){ values + (size_t)indices[i] * width, (uint32_t)width };
+        return;
+    }
+    default:
+        break;
+    }
+    if (width == 4) {
+        for (size_t i = 0; i < count; i++) pqr_store32(out + i * 4, pqr_load32(values + (size_t)indices[i] * 4));
+    } else if (width == 8) {
+        for (size_t i = 0; i < count; i++) {
+            const uint8_t *source = values + (size_t)indices[i] * 8;
+            pqr_store32(out + i * 8, pqr_load32(source));
+            pqr_store32(out + i * 8 + 4, pqr_load32(source + 4));
+        }
+    } else {
+        for (size_t i = 0; i < count; i++) memcpy(out + i * width, values + (size_t)indices[i] * width, width);
+    }
+}
+
+static void fill_dictionary(const pqr_column *column, uint8_t *out, uint32_t index, size_t count)
+{
+    size_t size = pqr_value_size(column->info->type);
+    uint8_t value[sizeof(pqr_int96)];
+    gather_dictionary(column, value, &index, 1);
+    if (size == 4) {
+        uint32_t word = pqr_load32(value);
+        for (size_t i = 0; i < count; i++) pqr_store32(out + i * 4, word);
+        return;
+    }
+    if (size == 8) {
+        uint32_t low = pqr_load32(value);
+        uint32_t high = pqr_load32(value + 4);
+        for (size_t i = 0; i < count; i++) {
+            pqr_store32(out + i * 8, low);
+            pqr_store32(out + i * 8 + 4, high);
+        }
+        return;
+    }
+    for (size_t i = 0; i < count; i++) memcpy(out + i * size, value, size);
+}
+
 static pqr_status decode_dictionary(pqr_column *column, uint8_t *out, size_t count)
 {
     uint32_t indices[INDEX_BATCH];
-    size_t width = column->width;
-    pqr_type type = column->info->type;
+    size_t size = pqr_value_size(column->info->type);
+    uint32_t limit = column->dictionary_count;
     size_t done = 0;
     while (done < count) {
-        size_t chunk = count - done < INDEX_BATCH ? count - done : INDEX_BATCH;
-        if (rle_read32(&column->indices, indices, chunk) != chunk) return PQR_ERR_FORMAT;
-        for (size_t i = 0; i < chunk; i++) {
-            if (indices[i] >= column->dictionary_count) return PQR_ERR_FORMAT;
-        }
-        if (type == PQR_BYTE_ARRAY) {
-            pqr_bytes *target = (pqr_bytes *)(void *)out + done;
-            for (size_t i = 0; i < chunk; i++) target[i] = column->dictionary_items[indices[i]];
-        } else if (type == PQR_FIXED_LEN_BYTE_ARRAY) {
-            pqr_bytes *target = (pqr_bytes *)(void *)out + done;
-            for (size_t i = 0; i < chunk; i++) {
-                target[i] = (pqr_bytes){ column->dictionary_values + (size_t)indices[i] * width, (uint32_t)width };
-            }
-        } else if (width == 4) {
-            uint32_t *target = (uint32_t *)(void *)out + done;
-            const uint32_t *source = (const uint32_t *)(const void *)column->dictionary_values;
-            for (size_t i = 0; i < chunk; i++) target[i] = source[indices[i]];
-        } else if (width == 8) {
-            uint64_t *target = (uint64_t *)(void *)out + done;
-            const uint64_t *source = (const uint64_t *)(const void *)column->dictionary_values;
-            for (size_t i = 0; i < chunk; i++) target[i] = source[indices[i]];
+        size_t want = count - done < INDEX_BATCH ? count - done : INDEX_BATCH;
+        pqr_rle_span span = pqr_rle_take(&column->indices, indices, want);
+        if (span.count == 0) return PQR_ERR_FORMAT;
+        if (span.run) {
+            if (span.value >= limit) return PQR_ERR_FORMAT;
+            fill_dictionary(column, out + done * size, span.value, span.count);
         } else {
-            for (size_t i = 0; i < chunk; i++) {
-                memcpy(out + (done + i) * width, column->dictionary_values + (size_t)indices[i] * width, width);
-            }
+            uint32_t largest = 0;
+            for (size_t i = 0; i < span.count; i++) largest = indices[i] > largest ? indices[i] : largest;
+            if (largest >= limit) return PQR_ERR_FORMAT;
+            gather_dictionary(column, out + done * size, indices, span.count);
         }
-        done += chunk;
+        done += span.count;
     }
     return PQR_OK;
 }
@@ -966,7 +915,7 @@ static pqr_status decode_values(pqr_column *column, uint8_t *out, size_t count)
         uint32_t chunk[INDEX_BATCH];
         for (size_t done = 0; done < count;) {
             size_t take_count = count - done < INDEX_BATCH ? count - done : INDEX_BATCH;
-            if (rle_read32(&column->indices, chunk, take_count) != take_count) return PQR_ERR_FORMAT;
+            if (pqr_rle_read32(&column->indices, chunk, take_count) != take_count) return PQR_ERR_FORMAT;
             for (size_t i = 0; i < take_count; i++) out[done + i] = (uint8_t)chunk[i];
             done += take_count;
         }
@@ -1081,18 +1030,16 @@ pqr_status pqr_column_read(pqr_column *column, size_t max_levels, uint16_t *defi
         if (count > column->levels_left) count = column->levels_left;
         size_t present = count;
         if (info->max_repetition_level > 0) {
-            if (levels_read(&column->repetition, repetition_levels + batch->levels, count) != count) {
+            size_t ignored = 0;
+            if (levels_read(&column->repetition, repetition_levels + batch->levels, count, 0, &ignored) != count) {
                 return PQR_ERR_FORMAT;
             }
         }
         if (max_definition > 0) {
-            uint16_t *levels = definition_levels + batch->levels;
-            if (levels_read(&column->definition, levels, count) != count) {
-                return PQR_ERR_FORMAT;
-            }
             present = 0;
-            for (size_t i = 0; i < count; i++) {
-                present += levels[i] == max_definition;
+            if (levels_read(&column->definition, definition_levels + batch->levels, count, max_definition, &present)
+                != count) {
+                return PQR_ERR_FORMAT;
             }
         }
         pqr_status status = decode_values(column, (uint8_t *)values + batch->values * value_size, present);
