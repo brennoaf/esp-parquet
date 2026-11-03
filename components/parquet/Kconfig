@@ -1,0 +1,11 @@
+menu "Parquet"
+
+    config PARQUET_HOT_PATH_IN_IRAM
+        bool "Place decoder and encoder hot paths in IRAM"
+        default n
+        help
+            Places the page decoders, decompressors and encoders in internal instruction RAM.
+            On an otherwise idle ESP32-S3 this measured no throughput gain and costs internal RAM,
+            so enable it only when other code competes for the flash cache.
+
+endmenu

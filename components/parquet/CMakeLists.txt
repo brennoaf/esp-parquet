@@ -1,0 +1,27 @@
+idf_component_register(
+    SRCS
+        "src/pqw_column.c"
+        "src/pqw_crc32.c"
+        "src/pqw_footer.c"
+        "src/pqw_posix.c"
+        "src/pqw_snappy.c"
+        "src/pqw_stdio.c"
+        "src/pqw_thrift.c"
+        "src/pqw_writer.c"
+        "src/pqr_codec.c"
+        "src/pqr_column.c"
+        "src/pqr_reader.c"
+        "src/pqr_stdio.c"
+        "src/pqr_thrift.c"
+        "src/pqr_zstd.c"
+    INCLUDE_DIRS "include"
+    PRIV_INCLUDE_DIRS "src"
+    PRIV_REQUIRES esp_rom
+    LDFRAGMENTS "linker.lf"
+)
+
+target_compile_options(${COMPONENT_LIB} PRIVATE -O2 -Wall -Wextra -Wshadow -Werror)
+
+if(CONFIG_IDF_TARGET_ESP32S3)
+    target_compile_options(${COMPONENT_LIB} PRIVATE -mno-strict-align)
+endif()
