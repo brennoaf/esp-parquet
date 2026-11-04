@@ -11,6 +11,9 @@ idf_component_register(
         "src/pqr_codec.c"
         "src/pqr_column.c"
         "src/pqr_inflate.c"
+        "src/pqr_flash.c"
+        "src/pqr_parallel.c"
+        "src/pqr_posix.c"
         "src/pqr_reader.c"
         "src/pqr_rle.c"
         "src/pqr_stdio.c"
@@ -19,6 +22,8 @@ idf_component_register(
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "src"
     LDFRAGMENTS "linker.lf"
+    REQUIRES esp_partition
+    PRIV_REQUIRES fatfs
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE -O2 -Wall -Wextra -Wshadow -Werror)
