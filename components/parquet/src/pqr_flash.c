@@ -11,6 +11,9 @@
 #define FIRST_DATA_CLUSTER 2u
 #define VERIFY_BYTES 64u
 #define INVALID_DRIVE 0xFFu
+#define PARTITION_FILE_MAGIC "PQRFILE1"
+#define PARTITION_HEADER_BYTES 16u
+#define PARTITION_MAGIC_BYTES 8u
 
 typedef struct {
     uint64_t offset;
@@ -84,6 +87,38 @@ pqr_status pqr_flash_map_file(const char *partition_label, const char *name, pqr
         return PQR_ERR_FORMAT;
     }
     *map = (pqr_flash_map){ .data = mapped, .size = extent.size, .handle = handle };
+    *source = pqr_memory_source(map->data, map->size);
+    return PQR_OK;
+}
+
+pqr_status pqr_flash_map_partition(const char *partition_label, pqr_flash_map *map, pqr_source *source)
+{
+    if (!partition_label || !map || !source) {
+        return PQR_ERR_ARGUMENT;
+    }
+    const esp_partition_t *partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY,
+                                                                partition_label);
+    if (!partition) {
+        return PQR_ERR_ARGUMENT;
+    }
+    uint8_t header[PARTITION_HEADER_BYTES];
+    if (esp_partition_read(partition, 0, header, sizeof(header)) != ESP_OK) {
+        return PQR_ERR_IO;
+    }
+    if (memcmp(header, PARTITION_FILE_MAGIC, PARTITION_MAGIC_BYTES) != 0) {
+        return PQR_ERR_FORMAT;
+    }
+    uint64_t size;
+    memcpy(&size, header + PARTITION_MAGIC_BYTES, sizeof(size));
+    if (size == 0 || size > partition->size - PARTITION_HEADER_BYTES) {
+        return PQR_ERR_FORMAT;
+    }
+    const void *mapped = NULL;
+    esp_partition_mmap_handle_t handle = 0;
+    if (esp_partition_mmap(partition, PARTITION_HEADER_BYTES, (size_t)size, ESP_PARTITION_MMAP_DATA, &mapped, &handle) != ESP_OK) {
+        return PQR_ERR_MEMORY;
+    }
+    *map = (pqr_flash_map){ .data = mapped, .size = (size_t)size, .handle = handle };
     *source = pqr_memory_source(map->data, map->size);
     return PQR_OK;
 }

@@ -1067,6 +1067,27 @@ pqr_status pqr_column_read(pqr_column *column, size_t max_levels, uint16_t *defi
     return PQR_OK;
 }
 
+static size_t page_item_memory(const pqr_column_info *info, const page_header *header)
+{
+    size_t count = (size_t)header->num_values;
+    size_t items = align8(count * sizeof(pqr_bytes) + 8);
+    size_t lengths = align8(count * sizeof(int32_t) + 4);
+    bool bytes = info->type == PQR_BYTE_ARRAY || info->type == PQR_FIXED_LEN_BYTE_ARRAY;
+    if (!bytes) {
+        return 0;
+    }
+    switch (header->encoding) {
+    case PQR_ENCODING_DELTA_LENGTH_BYTE_ARRAY:
+        return lengths + items;
+    case PQR_ENCODING_DELTA_BYTE_ARRAY:
+        return lengths * 2 + items + align8((size_t)header->uncompressed * 4 + 8);
+    case PQR_ENCODING_BYTE_STREAM_SPLIT:
+        return items + align8((size_t)header->uncompressed + 8);
+    default:
+        return 0;
+    }
+}
+
 pqr_status pqr_column_memory_required(const pqr_reader *reader, size_t row_group, size_t column_index,
                                       size_t *bytes)
 {
@@ -1079,6 +1100,7 @@ pqr_status pqr_column_memory_required(const pqr_reader *reader, size_t row_group
     uint64_t position = (uint64_t)pqr_chunk_start(chunk);
     uint64_t end = position + (uint64_t)chunk->total_compressed_size;
     size_t dictionary = 0;
+    size_t dictionary_peak = 0;
     size_t largest_page = 0;
     while (position < end) {
         page_header header;
@@ -1086,21 +1108,21 @@ pqr_status pqr_column_memory_required(const pqr_reader *reader, size_t row_group
         pqr_status status = read_header(&reader->source, position, end, &header, &header_size);
         if (status != PQR_OK) return status;
         position += header_size + (uint64_t)header.compressed;
+        bool plain = chunk->codec == PQR_CODEC_UNCOMPRESSED || (header.has_data_v2 && !header.is_compressed);
         size_t compressed = align8((size_t)header.compressed + PQR_PADDING);
-        size_t uncompressed = align8((size_t)header.uncompressed + PQR_PADDING);
-        size_t per_value = info->type == PQR_BYTE_ARRAY || info->type == PQR_FIXED_LEN_BYTE_ARRAY
-            ? sizeof(pqr_bytes) + sizeof(int32_t) * 2 : 0;
-        size_t items = align8((size_t)header.num_values * per_value + 32);
+        size_t output = plain ? compressed : align8((size_t)header.uncompressed + PQR_PADDING);
+        size_t scratch = plain ? 0 : workspace + compressed;
         if (header.type == PAGE_DICTIONARY) {
-            dictionary = compressed + uncompressed + workspace + items;
+            bool strings = info->type == PQR_BYTE_ARRAY || info->type == PQR_FIXED_LEN_BYTE_ARRAY;
+            dictionary = output + (strings ? align8((size_t)header.num_values * sizeof(pqr_bytes) + 8) : 0);
+            dictionary_peak = output + scratch;
             continue;
         }
-        size_t page = compressed + uncompressed + workspace + items;
-        if (info->type == PQR_BYTE_ARRAY || info->type == PQR_FIXED_LEN_BYTE_ARRAY) {
-            page += align8((size_t)header.uncompressed * 4 + 8);
-        }
+        size_t items = page_item_memory(info, &header);
+        size_t page = output + (scratch > items ? scratch : items);
         if (page > largest_page) largest_page = page;
     }
-    *bytes = column_header_size() + dictionary + largest_page;
+    size_t resident = dictionary + largest_page;
+    *bytes = column_header_size() + (resident > dictionary_peak ? resident : dictionary_peak);
     return PQR_OK;
 }
