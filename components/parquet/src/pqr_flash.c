@@ -123,6 +123,26 @@ pqr_status pqr_flash_map_partition(const char *partition_label, pqr_flash_map *m
     return PQR_OK;
 }
 
+pqr_status pqr_flash_map_range(const char *partition_label, uint64_t offset, uint64_t size, pqr_flash_map *map, pqr_source *source)
+{
+    if (!partition_label || !map || !source || size == 0) {
+        return PQR_ERR_ARGUMENT;
+    }
+    const esp_partition_t *partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY,
+                                                                partition_label);
+    if (!partition || offset > partition->size || size > partition->size - offset) {
+        return PQR_ERR_ARGUMENT;
+    }
+    const void *mapped = NULL;
+    esp_partition_mmap_handle_t handle = 0;
+    if (esp_partition_mmap(partition, (size_t)offset, (size_t)size, ESP_PARTITION_MMAP_DATA, &mapped, &handle) != ESP_OK) {
+        return PQR_ERR_MEMORY;
+    }
+    *map = (pqr_flash_map){ .data = mapped, .size = (size_t)size, .handle = handle };
+    *source = pqr_memory_source(map->data, map->size);
+    return PQR_OK;
+}
+
 void pqr_flash_unmap(pqr_flash_map *map)
 {
     if (map && map->data) {

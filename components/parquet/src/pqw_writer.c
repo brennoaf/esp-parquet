@@ -22,6 +22,7 @@ enum {
 
 enum {
     PARQUET_REQUIRED = 0,
+    PARQUET_OPTIONAL = 1,
     PARQUET_PAGE_DATA = 0,
     PARQUET_ENCODING_PLAIN = 0,
     PARQUET_ENCODING_RLE = 3,
@@ -46,6 +47,7 @@ typedef struct {
     uint64_t uncompressed;
     uint64_t compressed;
     uint32_t values;
+    uint32_t nulls;
 } chunk_info;
 
 struct pqw_writer {
@@ -67,6 +69,7 @@ struct pqw_writer {
     uint32_t row_groups;
     uint32_t max_rows;
     bool open;
+    bool has_required;
 };
 
 typedef struct {
@@ -81,6 +84,7 @@ typedef struct {
     size_t record_capacity;
     size_t total;
     bool snappy;
+    bool has_required;
 } layout;
 
 static size_t align_up(size_t value)
@@ -251,7 +255,7 @@ static void serialize_schema(pqw_thrift *thrift, const pqw_config *config)
         int32_t converted = converted_type(column);
         pqw_thrift_struct_begin(thrift);
         pqw_thrift_field_i32(thrift, 1, parquet_type(column->type));
-        pqw_thrift_field_i32(thrift, 3, PARQUET_REQUIRED);
+        pqw_thrift_field_i32(thrift, 3, column->optional ? PARQUET_OPTIONAL : PARQUET_REQUIRED);
         pqw_thrift_field_string(thrift, 4, column->name);
         if (converted >= 0) {
             pqw_thrift_field_i32(thrift, 6, converted);
@@ -281,11 +285,19 @@ static bool compute_layout(const pqw_config *config, layout *out)
     size_t count = config->column_count;
     size_t names = 0;
     size_t blocks = 0;
+    size_t pages = 0;
+    size_t largest_compressed_input = config->page_capacity;
     bool snappy = false;
+    bool has_required = false;
     for (size_t i = 0; i < count; i++) {
-        names += strlen(config->columns[i].name);
-        blocks += pqw_column_block_bytes(&config->columns[i]);
-        snappy = snappy || config->columns[i].codec == PQW_SNAPPY;
+        const pqw_column *column = &config->columns[i];
+        names += strlen(column->name);
+        blocks += pqw_column_block_bytes(column);
+        pages += align_up(pqw_column_page_bytes(column, config->page_capacity));
+        size_t input = pqw_column_level_bytes(column, config->page_capacity) + config->page_capacity;
+        if (input > largest_compressed_input) largest_compressed_input = input;
+        snappy = snappy || column->codec == PQW_SNAPPY;
+        has_required = has_required || !column->optional;
     }
     size_t schema = schema_length(config);
     if (schema == 0) {
@@ -293,12 +305,13 @@ static bool compute_layout(const pqw_config *config, layout *out)
     }
     memset(out, 0, sizeof(*out));
     out->snappy = snappy;
+    out->has_required = has_required;
     out->columns = align_up(sizeof(struct pqw_writer));
     out->chunks = out->columns + align_up(count * sizeof(pqw_column_state));
     out->pages = out->chunks + align_up(count * sizeof(chunk_info));
-    out->blocks = out->pages + count * align_up(config->page_capacity);
+    out->blocks = out->pages + pages;
     out->scratch = out->blocks + align_up(blocks);
-    size_t scratch_size = snappy ? pqw_snappy_max_compressed_length(config->page_capacity) : 0;
+    size_t scratch_size = snappy ? pqw_snappy_max_compressed_length(largest_compressed_input) : 0;
     size_t table_size = snappy ? PQW_SNAPPY_TABLE_ENTRIES * sizeof(uint16_t) : 0;
     out->table = out->scratch + align_up(scratch_size);
     out->schema = out->table + align_up(table_size);
@@ -324,6 +337,12 @@ size_t pqw_memory_size(const pqw_config *config)
     return compute_layout(config, &plan) ? plan.total : 0;
 }
 
+size_t pqw_journal_record_bytes(const pqw_config *config)
+{
+    layout plan;
+    return compute_layout(config, &plan) ? plan.record_capacity : 0;
+}
+
 pqw_status pqw_open(pqw_writer **writer, const pqw_config *config, void *memory, size_t memory_size)
 {
     layout plan;
@@ -345,11 +364,13 @@ pqw_status pqw_open(pqw_writer **writer, const pqw_config *config, void *memory,
     w->pending = base + plan.pending;
     w->record_capacity = plan.record_capacity;
     w->max_rows = config->max_rows_per_group == 0 ? INT32_MAX : config->max_rows_per_group;
+    w->has_required = plan.has_required;
 
     uint8_t *block = base + plan.blocks;
+    uint8_t *storage = base + plan.pages;
     for (size_t i = 0; i < config->column_count; i++) {
-        uint8_t *page = base + plan.pages + i * align_up(config->page_capacity);
-        pqw_column_init(&w->columns[i], &config->columns[i], page, config->page_capacity, block);
+        pqw_column_init(&w->columns[i], &config->columns[i], storage, config->page_capacity, block);
+        storage += align_up(pqw_column_page_bytes(&config->columns[i], config->page_capacity));
         block += pqw_column_block_bytes(&config->columns[i]);
     }
 
@@ -413,6 +434,7 @@ static pqw_status write_page(pqw_writer *writer, size_t index)
     chunk->uncompressed = thrift.length + page.length;
     chunk->compressed = thrift.length + body_length;
     chunk->values = page.count;
+    chunk->nulls = column->null_count;
     pqw_status status = data_write(writer, header, thrift.length);
     if (status == PQW_OK) {
         status = data_write(writer, body, body_length);
@@ -440,8 +462,11 @@ static size_t serialize_row_group(pqw_writer *writer, uint64_t group_offset, uin
         pqw_thrift_field_i64(&thrift, 2, (int64_t)chunk->offset);
         pqw_thrift_field_struct_begin(&thrift, 3);
         pqw_thrift_field_i32(&thrift, 1, parquet_type(spec->type));
-        pqw_thrift_field_list_begin(&thrift, 2, PQW_TC_I32, 1);
+        pqw_thrift_field_list_begin(&thrift, 2, PQW_TC_I32, spec->optional ? 2u : 1u);
         pqw_thrift_element_i32(&thrift, parquet_encoding(spec->encoding));
+        if (spec->optional) {
+            pqw_thrift_element_i32(&thrift, PARQUET_ENCODING_RLE);
+        }
         pqw_thrift_field_list_begin(&thrift, 3, PQW_TC_BINARY, 1);
         pqw_thrift_element_string(&thrift, spec->name);
         pqw_thrift_field_i32(&thrift, 4, spec->codec == PQW_SNAPPY ? 1 : 0);
@@ -450,7 +475,7 @@ static size_t serialize_row_group(pqw_writer *writer, uint64_t group_offset, uin
         pqw_thrift_field_i64(&thrift, 7, (int64_t)chunk->compressed);
         pqw_thrift_field_i64(&thrift, 9, (int64_t)chunk->offset);
         pqw_thrift_field_struct_begin(&thrift, 12);
-        pqw_thrift_field_i64(&thrift, 3, 0);
+        pqw_thrift_field_i64(&thrift, 3, chunk->nulls);
         uint8_t min[8];
         uint8_t max[8];
         size_t max_length = pqw_column_bound(column, true, max);
@@ -551,14 +576,24 @@ static uint32_t group_room(const pqw_writer *writer)
     return room;
 }
 
-pqw_status pqw_write_rows(pqw_writer *writer, const pqw_value *rows, size_t row_count)
+static bool required_columns_present(const pqw_writer *writer, const uint8_t *present, size_t row_count)
 {
-    if (!writer || !writer->open) {
-        return PQW_ERR_STATE;
+    size_t columns = writer->config.column_count;
+    for (size_t c = 0; c < columns; c++) {
+        if (writer->config.columns[c].optional) {
+            continue;
+        }
+        for (size_t row = 0; row < row_count; row++) {
+            if (!present[row * columns + c]) {
+                return false;
+            }
+        }
     }
-    if (!rows && row_count > 0) {
-        return PQW_ERR_ARGUMENT;
-    }
+    return true;
+}
+
+static pqw_status write_rows(pqw_writer *writer, const pqw_value *rows, const uint8_t *present, size_t row_count)
+{
     size_t columns = writer->config.column_count;
     while (row_count > 0) {
         uint32_t room = group_room(writer);
@@ -575,13 +610,41 @@ pqw_status pqw_write_rows(pqw_writer *writer, const pqw_value *rows, size_t row_
         }
         uint32_t batch = row_count < room ? (uint32_t)row_count : room;
         for (size_t i = 0; i < columns; i++) {
-            pqw_column_append(&writer->columns[i], rows + i, columns, batch);
+            pqw_column_append(&writer->columns[i], rows + i, present ? present + i : NULL, columns, batch);
         }
         writer->rows_buffered += batch;
         rows += (size_t)batch * columns;
+        if (present) {
+            present += (size_t)batch * columns;
+        }
         row_count -= batch;
     }
     return PQW_OK;
+}
+
+pqw_status pqw_write_rows(pqw_writer *writer, const pqw_value *rows, size_t row_count)
+{
+    if (!writer || !writer->open) {
+        return PQW_ERR_STATE;
+    }
+    if (!rows && row_count > 0) {
+        return PQW_ERR_ARGUMENT;
+    }
+    return write_rows(writer, rows, NULL, row_count);
+}
+
+pqw_status pqw_write_rows_nullable(pqw_writer *writer, const pqw_value *rows, const uint8_t *present, size_t row_count)
+{
+    if (!writer || !writer->open) {
+        return PQW_ERR_STATE;
+    }
+    if ((!rows || !present) && row_count > 0) {
+        return PQW_ERR_ARGUMENT;
+    }
+    if (writer->has_required && !required_columns_present(writer, present, row_count)) {
+        return PQW_ERR_ARGUMENT;
+    }
+    return write_rows(writer, rows, present, row_count);
 }
 
 pqw_status pqw_write_row(pqw_writer *writer, const pqw_value *row)

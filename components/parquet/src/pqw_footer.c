@@ -196,6 +196,19 @@ static pqw_status summarize(const pqw_journal *journal, uint8_t *scratch, size_t
     }
 }
 
+pqw_status pqw_journal_committed_rows(const pqw_journal *journal, uint8_t *scratch, size_t scratch_size, uint64_t *rows)
+{
+    if (!journal || !journal->rewind || !journal->read || !scratch || scratch_size < PQW_MIN_RECOVERY_SCRATCH || !rows) {
+        return PQW_ERR_ARGUMENT;
+    }
+    journal_summary summary;
+    pqw_status status = summarize(journal, scratch, scratch_size, &summary);
+    if (status == PQW_OK) {
+        *rows = summary.rows;
+    }
+    return status;
+}
+
 static pqw_status skip_bytes(const pqw_journal *journal, size_t length, uint8_t *scratch, size_t scratch_size)
 {
     bool complete = false;

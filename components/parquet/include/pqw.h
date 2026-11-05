@@ -58,6 +58,7 @@ typedef struct {
     pqw_encoding encoding;
     pqw_codec codec;
     pqw_logical logical;
+    bool optional;
 } pqw_column;
 
 typedef union {
@@ -107,13 +108,16 @@ typedef struct pqw_writer pqw_writer;
 #define PQW_MAX_ROW_GROUPS_PER_SYNC 256u
 
 size_t pqw_memory_size(const pqw_config *config);
+size_t pqw_journal_record_bytes(const pqw_config *config);
 pqw_status pqw_open(pqw_writer **writer, const pqw_config *config, void *memory, size_t memory_size);
 pqw_status pqw_write_row(pqw_writer *writer, const pqw_value *row);
 pqw_status pqw_write_rows(pqw_writer *writer, const pqw_value *rows, size_t row_count);
+pqw_status pqw_write_rows_nullable(pqw_writer *writer, const pqw_value *rows, const uint8_t *present, size_t row_count);
 pqw_status pqw_flush_row_group(pqw_writer *writer);
 pqw_status pqw_close(pqw_writer *writer);
 pqw_stats pqw_get_stats(const pqw_writer *writer);
 pqw_status pqw_recover(const pqw_sink *data, const pqw_journal *journal, uint8_t *scratch, size_t scratch_size);
+pqw_status pqw_journal_committed_rows(const pqw_journal *journal, uint8_t *scratch, size_t scratch_size, uint64_t *rows);
 const char *pqw_status_name(pqw_status status);
 
 #ifdef __cplusplus

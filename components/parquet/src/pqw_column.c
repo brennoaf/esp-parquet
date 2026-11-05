@@ -12,6 +12,12 @@
 #define DOUBLE_ORDER_MASK UINT64_C(0x7FFFFFFFFFFFFFFF)
 #define FLOAT_INFINITY_BITS UINT32_C(0x7F800000)
 #define DOUBLE_INFINITY_BITS UINT64_C(0x7FF0000000000000)
+#define LEVEL_LENGTH_BYTES 4u
+#define LEVEL_SLACK_BYTES 16u
+#define LEVEL_LITERAL_RUN_BYTES 63u
+#define LEVEL_MIN_RLE_BYTES 3u
+#define PAGE_ALIGNMENT 8u
+#define PAGE_BYTES_PER_LEVEL 2u
 
 static uint8_t type_width(pqw_type type)
 {
@@ -442,6 +448,107 @@ static pqw_page byte_stream_split_finish(pqw_column_state *column)
     return (pqw_page){ column->page, (size_t)column->count * column->width, column->count };
 }
 
+static size_t level_row_limit(size_t capacity)
+{
+    size_t limit = capacity / PAGE_BYTES_PER_LEVEL;
+    return limit > INT32_MAX ? INT32_MAX : limit;
+}
+
+static size_t level_bitmap_bytes(size_t levels)
+{
+    return (levels + 7u) / 8u;
+}
+
+static size_t align_page(size_t value)
+{
+    return (value + PAGE_ALIGNMENT - 1u) & ~(size_t)(PAGE_ALIGNMENT - 1u);
+}
+
+static size_t level_prefix_bytes(size_t capacity)
+{
+    size_t bitmap = level_bitmap_bytes(level_row_limit(capacity));
+    return align_page(LEVEL_LENGTH_BYTES + bitmap + bitmap / LEVEL_LITERAL_RUN_BYTES + LEVEL_SLACK_BYTES);
+}
+
+size_t pqw_column_level_bytes(const pqw_column *spec, size_t capacity)
+{
+    return spec->optional ? level_prefix_bytes(capacity) : 0;
+}
+
+size_t pqw_column_page_bytes(const pqw_column *spec, size_t capacity)
+{
+    size_t bitmap = spec->optional ? align_page(level_bitmap_bytes(level_row_limit(capacity))) : 0;
+    return bitmap + pqw_column_level_bytes(spec, capacity) + capacity;
+}
+
+static void levels_mark(uint8_t *defined, uint32_t first, uint32_t count)
+{
+    uint32_t end = first + count;
+    uint32_t bit = first;
+    while (bit < end && (bit & 7u) != 0) {
+        defined[bit >> 3] |= (uint8_t)(1u << (bit & 7u));
+        bit++;
+    }
+    if (end - bit >= 8u) {
+        size_t bytes = (end - bit) >> 3;
+        memset(defined + (bit >> 3), 0xFF, bytes);
+        bit += (uint32_t)bytes * 8u;
+    }
+    while (bit < end) {
+        defined[bit >> 3] |= (uint8_t)(1u << (bit & 7u));
+        bit++;
+    }
+}
+
+static size_t levels_emit_literal(uint8_t *out, const uint8_t *defined, size_t first, size_t end)
+{
+    if (first == end) {
+        return 0;
+    }
+    size_t written = pqw_put_varint(out, ((uint64_t)(end - first) << 1) | 1u);
+    memcpy(out + written, defined + first, end - first);
+    return written + (end - first);
+}
+
+static size_t levels_encode(const uint8_t *defined, uint32_t count, uint8_t *out)
+{
+    size_t bytes = level_bitmap_bytes(count);
+    uint8_t last_mask = (count & 7u) ? (uint8_t)((1u << (count & 7u)) - 1u) : 0xFFu;
+    size_t written = 0;
+    size_t literal_start = 0;
+    size_t i = 0;
+    while (i < bytes) {
+        uint8_t mask = i + 1u == bytes ? last_mask : 0xFFu;
+        uint8_t current = defined[i] & mask;
+        bool uniform = current == 0 || current == mask;
+        if (!uniform) {
+            i++;
+            continue;
+        }
+        bool set = current != 0;
+        size_t j = i + 1u;
+        while (j < bytes) {
+            uint8_t next_mask = j + 1u == bytes ? last_mask : 0xFFu;
+            if ((defined[j] & next_mask) != (set ? next_mask : 0u)) {
+                break;
+            }
+            j++;
+        }
+        if (j - i < LEVEL_MIN_RLE_BYTES) {
+            i = j;
+            continue;
+        }
+        written += levels_emit_literal(out + written, defined, literal_start, i);
+        uint64_t run_values = j == bytes ? (uint64_t)count - (uint64_t)i * 8u : (uint64_t)(j - i) * 8u;
+        written += pqw_put_varint(out + written, run_values << 1);
+        out[written++] = set ? 1u : 0u;
+        i = j;
+        literal_start = j;
+    }
+    written += levels_emit_literal(out + written, defined, literal_start, bytes);
+    return written;
+}
+
 size_t pqw_column_block_bytes(const pqw_column *spec)
 {
     if (spec->encoding != PQW_DELTA_BINARY_PACKED) {
@@ -450,9 +557,18 @@ size_t pqw_column_block_bytes(const pqw_column *spec)
     return PQW_DELTA_BLOCK_VALUES * (spec->type == PQW_INT32 ? sizeof(int32_t) : sizeof(int64_t));
 }
 
-void pqw_column_init(pqw_column_state *column, const pqw_column *spec, uint8_t *page, size_t capacity, void *block)
+void pqw_column_init(pqw_column_state *column, const pqw_column *spec, uint8_t *storage, size_t capacity, void *block)
 {
     memset(column, 0, sizeof(*column));
+    uint8_t *page = storage;
+    if (spec->optional) {
+        size_t bitmap = level_bitmap_bytes(level_row_limit(capacity));
+        memset(storage, 0, bitmap);
+        column->defined = storage;
+        column->level_prefix = storage + align_page(bitmap);
+        page = column->level_prefix + level_prefix_bytes(capacity);
+        column->level_limit = (uint32_t)level_row_limit(capacity);
+    }
     column->type = spec->type;
     column->encoding = spec->encoding;
     column->codec = spec->codec;
@@ -464,7 +580,7 @@ void pqw_column_init(pqw_column_state *column, const pqw_column *spec, uint8_t *
     column->value_limit = limit > INT32_MAX ? INT32_MAX : (uint32_t)limit;
 }
 
-uint32_t pqw_column_room(const pqw_column_state *column)
+static uint32_t value_room(const pqw_column_state *column)
 {
     if (column->encoding != PQW_DELTA_BINARY_PACKED) {
         return column->value_limit - column->count;
@@ -481,11 +597,18 @@ uint32_t pqw_column_room(const pqw_column_state *column)
     return (uint32_t)(room < limit ? room : limit);
 }
 
-void pqw_column_append(pqw_column_state *column, const pqw_value *values, size_t stride, uint32_t count)
+uint32_t pqw_column_room(const pqw_column_state *column)
 {
-    if (count == 0) {
-        return;
+    uint32_t room = value_room(column);
+    if (column->defined) {
+        uint32_t level_room = column->level_limit - column->level_count;
+        if (level_room < room) room = level_room;
     }
+    return room;
+}
+
+static void append_values(pqw_column_state *column, const pqw_value *values, size_t stride, uint32_t count)
+{
     update_bounds(column, values, stride, count);
     switch (column->encoding) {
     case PQW_PLAIN:
@@ -509,7 +632,41 @@ void pqw_column_append(pqw_column_state *column, const pqw_value *values, size_t
     column->count += count;
 }
 
-pqw_page pqw_column_finish(pqw_column_state *column)
+void pqw_column_append(pqw_column_state *column, const pqw_value *values, const uint8_t *present, size_t stride,
+                       uint32_t count)
+{
+    if (count == 0) {
+        return;
+    }
+    if (!column->defined) {
+        append_values(column, values, stride, count);
+        return;
+    }
+    if (!present) {
+        levels_mark(column->defined, column->level_count, count);
+        append_values(column, values, stride, count);
+        column->level_count += count;
+        return;
+    }
+    uint32_t i = 0;
+    while (i < count) {
+        if (!present[(size_t)i * stride]) {
+            column->null_count++;
+            i++;
+            continue;
+        }
+        uint32_t end = i + 1u;
+        while (end < count && present[(size_t)end * stride]) {
+            end++;
+        }
+        levels_mark(column->defined, column->level_count + i, end - i);
+        append_values(column, values + (size_t)i * stride, stride, end - i);
+        i = end;
+    }
+    column->level_count += count;
+}
+
+static pqw_page finish_values(pqw_column_state *column)
 {
     switch (column->encoding) {
     case PQW_DELTA_BINARY_PACKED:
@@ -522,12 +679,31 @@ pqw_page pqw_column_finish(pqw_column_state *column)
     return (pqw_page){ column->page, (size_t)column->count * column->width, column->count };
 }
 
+pqw_page pqw_column_finish(pqw_column_state *column)
+{
+    pqw_page page = finish_values(column);
+    if (!column->defined) {
+        return page;
+    }
+    size_t encoded = levels_encode(column->defined, column->level_count, column->level_prefix + LEVEL_LENGTH_BYTES);
+    pqw_store_le32(column->level_prefix, (uint32_t)encoded);
+    size_t prefix = LEVEL_LENGTH_BYTES + encoded;
+    uint8_t *start = (uint8_t *)page.data - prefix;
+    memmove(start, column->level_prefix, prefix);
+    return (pqw_page){ start, prefix + page.length, column->level_count };
+}
+
 void pqw_column_reset(pqw_column_state *column)
 {
     column->length = 0;
     column->count = 0;
     column->block_count = 0;
     column->has_bounds = false;
+    if (column->defined) {
+        memset(column->defined, 0, level_bitmap_bytes(column->level_count));
+    }
+    column->level_count = 0;
+    column->null_count = 0;
 }
 
 size_t pqw_column_bound(const pqw_column_state *column, bool upper, uint8_t out[8])

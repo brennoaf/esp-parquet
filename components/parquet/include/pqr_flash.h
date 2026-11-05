@@ -16,6 +16,7 @@ typedef struct {
 
 pqr_status pqr_flash_map_file(const char *partition_label, const char *name, pqr_flash_map *map, pqr_source *source);
 pqr_status pqr_flash_map_partition(const char *partition_label, pqr_flash_map *map, pqr_source *source);
+pqr_status pqr_flash_map_range(const char *partition_label, uint64_t offset, uint64_t size, pqr_flash_map *map, pqr_source *source);
 void pqr_flash_unmap(pqr_flash_map *map);
 
 #ifdef __cplusplus
