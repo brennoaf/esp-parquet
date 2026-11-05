@@ -204,11 +204,10 @@ static pqr_status levels_init(level_decoder *levels, int32_t encoding, unsigned 
     return PQR_OK;
 }
 
-static size_t levels_read(level_decoder *levels, uint16_t *out, size_t count, uint16_t present_level,
-                          size_t *present)
+static size_t levels_read(level_decoder *levels, uint16_t *out, size_t count, uint16_t max_level, size_t *present)
 {
     if (!levels->packed) {
-        return pqr_rle_read_levels(&levels->rle, out, count, present_level, present);
+        return pqr_rle_read_levels(&levels->rle, out, count, max_level, present);
     }
     size_t done = 0;
     size_t defined = 0;
@@ -217,8 +216,11 @@ static size_t levels_read(level_decoder *levels, uint16_t *out, size_t count, ui
         for (unsigned i = 0; i < levels->width; i++, levels->bit++) {
             value = (uint16_t)(value << 1 | ((levels->data[levels->bit >> 3] >> (7 - (levels->bit & 7u))) & 1u));
         }
+        if (value > max_level) {
+            return 0;
+        }
         out[done] = value;
-        defined += value == present_level;
+        defined += value == max_level;
     }
     *present += defined;
     return done;
@@ -304,6 +306,17 @@ static inline uint64_t delta_extract(delta_decoder *delta)
     return low | high << 32;
 }
 
+static inline bool delta_has_buffered(const delta_decoder *delta)
+{
+    return delta->unpacked_index < delta->unpacked_count;
+}
+
+static inline bool delta_chunk_fits(const delta_decoder *delta)
+{
+    size_t chunk_end = (size_t)(delta->bit >> 3) + DELTA_CHUNK * delta->width / 8u;
+    return chunk_end <= (size_t)(delta->end - delta->data);
+}
+
 static pqr_status delta_read(delta_decoder *delta, void *out, size_t count, bool narrow)
 {
     int32_t *out32 = out;
@@ -345,8 +358,8 @@ static pqr_status delta_read(delta_decoder *delta, void *out, size_t count, bool
                     out64[i + k] = (int64_t)last;
                 }
             }
-        } else if (delta->width <= 32) {
-            if (delta->unpacked_index == delta->unpacked_count) {
+        } else if (delta->width <= 32 && (delta_has_buffered(delta) || delta_chunk_fits(delta))) {
+            if (!delta_has_buffered(delta)) {
                 pqr_unpack(delta->data + (delta->bit >> 3), delta->width, delta->unpacked,
                            DELTA_CHUNK / PQR_RLE_GROUP);
                 delta->bit += DELTA_CHUNK * delta->width;
@@ -550,7 +563,9 @@ static pqr_status load_body(pqr_column *column, const page_header *header, uint6
     size_t uncompressed = (size_t)header->uncompressed;
     pqr_codec codec = column->chunk->codec;
     bool plain = codec == PQR_CODEC_UNCOMPRESSED || (header->has_data_v2 && !header->is_compressed);
-    const uint8_t *mapped = source->map ? source->map(source->context, body_offset, compressed) : NULL;
+    uint64_t mapped_length = (uint64_t)compressed + PQR_PADDING;
+    bool mappable = source->map && mapped_length <= source->size && body_offset <= source->size - mapped_length;
+    const uint8_t *mapped = mappable ? source->map(source->context, body_offset, (size_t)mapped_length) : NULL;
     if (plain && mapped) {
         *data = mapped;
         return PQR_OK;
@@ -1031,7 +1046,8 @@ pqr_status pqr_column_read(pqr_column *column, size_t max_levels, uint16_t *defi
         size_t present = count;
         if (info->max_repetition_level > 0) {
             size_t ignored = 0;
-            if (levels_read(&column->repetition, repetition_levels + batch->levels, count, 0, &ignored) != count) {
+            if (levels_read(&column->repetition, repetition_levels + batch->levels, count, info->max_repetition_level,
+                            &ignored) != count) {
                 return PQR_ERR_FORMAT;
             }
         }

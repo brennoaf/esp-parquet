@@ -31,6 +31,6 @@ void pqr_unpack(const uint8_t *in, unsigned width, uint32_t *out, size_t groups)
 void pqr_rle_init(pqr_rle *rle, const uint8_t *pos, const uint8_t *end, unsigned width);
 pqr_rle_span pqr_rle_take(pqr_rle *rle, uint32_t *out, size_t max);
 size_t pqr_rle_read32(pqr_rle *rle, uint32_t *out, size_t count);
-size_t pqr_rle_read_levels(pqr_rle *rle, uint16_t *out, size_t count, uint16_t present_level, size_t *present);
+size_t pqr_rle_read_levels(pqr_rle *rle, uint16_t *out, size_t count, uint16_t max_level, size_t *present);
 
 #endif

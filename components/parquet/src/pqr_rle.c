@@ -5,6 +5,7 @@
 #include "pqr_internal.h"
 
 #define LEVEL_CHUNK 64u
+#define GROUP_BYTES_MAX (64u + 8u)
 
 static inline __attribute__((always_inline)) void unpack_small(const uint8_t *restrict in, uint32_t *restrict out,
                                                                unsigned width)
@@ -97,6 +98,18 @@ void pqr_rle_init(pqr_rle *rle, const uint8_t *pos, const uint8_t *end, unsigned
     rle->mask = width >= 32 ? UINT32_MAX : (1u << width) - 1u;
 }
 
+static void unpack_last_group(pqr_rle *rle)
+{
+    size_t available = (size_t)(rle->end - rle->literal_data);
+    if (available >= rle->width) {
+        pqr_unpack(rle->literal_data, rle->width, rle->buffer, 1);
+        return;
+    }
+    uint8_t group[GROUP_BYTES_MAX] = { 0 };
+    memcpy(group, rle->literal_data, available);
+    pqr_unpack(group, rle->width, rle->buffer, 1);
+}
+
 static bool next_run(pqr_rle *rle)
 {
     while (rle->pos < rle->end) {
@@ -158,7 +171,7 @@ pqr_rle_span pqr_rle_take(pqr_rle *rle, uint32_t *out, size_t max)
                 rle->literal -= (uint32_t)(groups * PQR_RLE_GROUP);
                 return (pqr_rle_span){ groups * PQR_RLE_GROUP, false, 0 };
             }
-            pqr_unpack(rle->literal_data, rle->width, rle->buffer, 1);
+            unpack_last_group(rle);
             rle->literal_data += rle->width;
             rle->buffered = (uint8_t)(rle->literal < PQR_RLE_GROUP ? rle->literal : PQR_RLE_GROUP);
             rle->literal -= rle->buffered;
@@ -185,11 +198,12 @@ size_t pqr_rle_read32(pqr_rle *rle, uint32_t *out, size_t count)
     return done;
 }
 
-size_t pqr_rle_read_levels(pqr_rle *rle, uint16_t *out, size_t count, uint16_t present_level, size_t *present)
+size_t pqr_rle_read_levels(pqr_rle *rle, uint16_t *out, size_t count, uint16_t max_level, size_t *present)
 {
     uint32_t chunk[LEVEL_CHUNK];
     size_t done = 0;
     size_t defined = 0;
+    uint32_t peak = 0;
     while (done < count) {
         size_t want = count - done < LEVEL_CHUNK ? count - done : LEVEL_CHUNK;
         pqr_rle_span span = pqr_rle_take(rle, chunk, want);
@@ -197,15 +211,24 @@ size_t pqr_rle_read_levels(pqr_rle *rle, uint16_t *out, size_t count, uint16_t p
         if (span.run) {
             uint16_t value = (uint16_t)span.value;
             for (size_t i = 0; i < span.count; i++) out[done + i] = value;
-            if (value == present_level) defined += span.count;
+            if (value == max_level) defined += span.count;
+            peak = value > peak ? value : peak;
         } else {
             for (size_t i = 0; i < span.count; i++) {
                 uint16_t value = (uint16_t)chunk[i];
                 out[done + i] = value;
-                defined += value == present_level;
+                defined += value == max_level;
+            }
+            if (max_level != rle->mask) {
+                for (size_t i = 0; i < span.count; i++) {
+                    peak = chunk[i] > peak ? chunk[i] : peak;
+                }
             }
         }
         done += span.count;
+    }
+    if (peak > max_level) {
+        return 0;
     }
     *present += defined;
     return done;
