@@ -1,0 +1,3 @@
+components/parquet/src/pqr_brotli_tables.c contains the Brotli static dictionary
+and word transforms defined in RFC 7932, Brotli Compressed Data Format
+(J. Alakuijala and Z. Szabadka, IETF, 2016).
