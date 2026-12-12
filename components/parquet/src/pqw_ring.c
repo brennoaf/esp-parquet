@@ -8,22 +8,24 @@
 #define MEMORY_ALIGNMENT 8u
 #define SECTOR_BYTES 4096u
 #define PROGRAM_PAGE_BYTES 256u
-#define HEADER_MAGIC "PQWRING1"
+#define HEADER_MAGIC "PQWRING2"
 #define HEADER_MAGIC_BYTES 8u
 #define HEADER_SEQUENCE_OFFSET 8u
-#define HEADER_CRC_OFFSET 12u
-#define HEADER_SIZE_OFFSET 16u
-#define HEADER_BYTES 24u
-#define HEADER_SIGNED_BYTES 12u
+#define HEADER_SEGMENT_OFFSET 12u
+#define HEADER_CRC_OFFSET 16u
+#define HEADER_SIGNED_BYTES 16u
+#define HEADER_FIXED_BYTES 20u
+#define FINAL_SLOT_OFFSET 24u
+#define FINAL_SLOT_BYTES 12u
+#define FINAL_SLOT_CRC_OFFSET 8u
+#define FINAL_SLOTS 4u
+#define HEADER_BYTES (FINAL_SLOT_OFFSET + FINAL_SLOTS * FINAL_SLOT_BYTES)
 #define DATA_OFFSET SECTOR_BYTES
-#define SIZE_UNSET UINT64_MAX
 #define SIZE_DISCARDED UINT64_C(0)
 #define ROTATION_CHECK_ROWS 256u
-#define PAGE_OVERHEAD_BYTES 128u
 #define SCAN_BLOCK_BYTES 256u
 #define MIN_SEGMENTS 2u
 #define NO_SEGMENT UINT32_MAX
-#define LEVEL_BYTES_DIVISOR 16u
 
 struct pqw_ring {
     pqw_ring_config config;
@@ -42,7 +44,6 @@ struct pqw_ring {
     uint64_t journal_base;
     uint64_t journal_position;
     uint64_t journal_read_position;
-    size_t worst_group_bytes;
     size_t journal_reserve_bytes;
     uint64_t file_rows;
     uint32_t next_index;
@@ -164,6 +165,16 @@ size_t pqw_ring_memory_size(const pqw_ring_config *config)
     return required ? align_memory(sizeof(struct pqw_ring)) + required : 0;
 }
 
+static bool slot_is_erased(const uint8_t *slot)
+{
+    for (size_t i = 0; i < FINAL_SLOT_BYTES; i++) {
+        if (slot[i] != 0xFFu) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static pqw_status read_header(const esp_partition_t *partition, uint64_t base, pqw_ring_segment_info *info)
 {
     uint8_t header[HEADER_BYTES];
@@ -180,13 +191,20 @@ static pqw_status read_header(const esp_partition_t *partition, uint64_t base, p
     if (pqw_crc32_update(0, header, HEADER_SIGNED_BYTES) != stored_crc) {
         return PQW_OK;
     }
-    uint64_t size;
     memcpy(&info->sequence, header + HEADER_SEQUENCE_OFFSET, sizeof(info->sequence));
-    memcpy(&size, header + HEADER_SIZE_OFFSET, sizeof(size));
+    memcpy(&info->segment_bytes, header + HEADER_SEGMENT_OFFSET, sizeof(info->segment_bytes));
     info->valid = true;
-    info->finalized = size != SIZE_UNSET;
     info->file_offset = base + DATA_OFFSET;
-    info->file_size = size == SIZE_UNSET ? 0 : size;
+    for (size_t i = 0; i < FINAL_SLOTS; i++) {
+        const uint8_t *slot = header + FINAL_SLOT_OFFSET + i * FINAL_SLOT_BYTES;
+        uint32_t slot_crc;
+        memcpy(&slot_crc, slot + FINAL_SLOT_CRC_OFFSET, sizeof(slot_crc));
+        if (!slot_is_erased(slot) && pqw_crc32_update(0, slot, FINAL_SLOT_CRC_OFFSET) == slot_crc) {
+            memcpy(&info->file_size, slot, sizeof(info->file_size));
+            info->finalized = true;
+            return PQW_OK;
+        }
+    }
     return PQW_OK;
 }
 
@@ -204,8 +222,22 @@ static void select_segment(struct pqw_ring *ring, uint32_t index)
 
 static pqw_status write_final_size(struct pqw_ring *ring, uint64_t size)
 {
-    size_t offset = (size_t)(ring->segment_base + HEADER_SIZE_OFFSET);
-    return from_esp(esp_partition_write(ring->partition, offset, &size, sizeof(size)));
+    uint8_t slots[FINAL_SLOTS * FINAL_SLOT_BYTES];
+    size_t base = (size_t)ring->segment_base + FINAL_SLOT_OFFSET;
+    pqw_status status = from_esp(esp_partition_read(ring->partition, base, slots, sizeof(slots)));
+    if (status != PQW_OK) {
+        return status;
+    }
+    for (size_t i = 0; i < FINAL_SLOTS; i++) {
+        if (slot_is_erased(slots + i * FINAL_SLOT_BYTES)) {
+            uint8_t slot[FINAL_SLOT_BYTES];
+            memcpy(slot, &size, sizeof(size));
+            uint32_t crc = pqw_crc32_update(0, slot, FINAL_SLOT_CRC_OFFSET);
+            memcpy(slot + FINAL_SLOT_CRC_OFFSET, &crc, sizeof(crc));
+            return from_esp(esp_partition_write(ring->partition, base + i * FINAL_SLOT_BYTES, slot, sizeof(slot)));
+        }
+    }
+    return PQW_ERR_IO;
 }
 
 static pqw_status find_data_tail(struct pqw_ring *ring, uint64_t *tail)
@@ -251,6 +283,10 @@ static pqw_status recover_segment(struct pqw_ring *ring, uint32_t index)
     }
     ring->data_position = (tail + PROGRAM_PAGE_BYTES - 1u) & ~(uint64_t)(PROGRAM_PAGE_BYTES - 1u);
     status = pqw_recover(&ring->writer_config.data, &journal, ring->writer_memory, ring->writer_memory_size);
+    if (status == PQW_ERR_MEMORY) {
+        ring->files_discarded++;
+        return write_final_size(ring, SIZE_DISCARDED);
+    }
     if (status != PQW_OK) {
         return status;
     }
@@ -269,9 +305,10 @@ static pqw_status start_pending_segment(struct pqw_ring *ring)
     if (status != PQW_OK) {
         return status;
     }
-    uint8_t header[HEADER_BYTES - sizeof(uint64_t)];
+    uint8_t header[HEADER_FIXED_BYTES];
     memcpy(header, HEADER_MAGIC, HEADER_MAGIC_BYTES);
     memcpy(header + HEADER_SEQUENCE_OFFSET, &sequence, sizeof(sequence));
+    memcpy(header + HEADER_SEGMENT_OFFSET, &ring->config.segment_bytes, sizeof(ring->config.segment_bytes));
     uint32_t crc = pqw_crc32_update(0, header, HEADER_SIGNED_BYTES);
     memcpy(header + HEADER_CRC_OFFSET, &crc, sizeof(crc));
     status = from_esp(esp_partition_write(ring->partition, (size_t)ring->segment_base, header, sizeof(header)));
@@ -341,12 +378,6 @@ pqw_status pqw_ring_open(pqw_ring **out, const pqw_ring_config *config, void *me
     ring->writer_memory_size = required - align_memory(sizeof(struct pqw_ring));
     ring->writer_config = writer_config_for(config, ring);
 
-    size_t group_bytes = 0;
-    for (size_t i = 0; i < config->column_count; i++) {
-        size_t levels = config->columns[i].optional ? config->page_capacity / LEVEL_BYTES_DIVISOR : 0;
-        group_bytes += config->page_capacity + levels + PAGE_OVERHEAD_BYTES;
-    }
-    ring->worst_group_bytes = group_bytes + group_bytes / 6u;
     ring->journal_reserve_bytes = pqw_journal_record_bytes(&ring->writer_config) * config->row_groups_per_sync;
 
     uint32_t newest = NO_SEGMENT;
@@ -359,6 +390,9 @@ pqw_status pqw_ring_open(pqw_ring **out, const pqw_ring_config *config, void *me
         }
         if (!info.valid) {
             continue;
+        }
+        if (info.segment_bytes != config->segment_bytes) {
+            return PQW_ERR_ARGUMENT;
         }
         if (!info.finalized) {
             status = recover_segment(ring, index);
@@ -378,10 +412,13 @@ pqw_status pqw_ring_open(pqw_ring **out, const pqw_ring_config *config, void *me
     return PQW_OK;
 }
 
-static bool segment_is_full(const struct pqw_ring *ring)
+static bool segment_is_full(const struct pqw_ring *ring, const pqw_value *rows, const uint8_t *present, size_t row_count)
 {
+    if (ring->file_rows == 0) {
+        return false;
+    }
     uint64_t data_used = pqw_get_stats(ring->writer).bytes_written;
-    if (data_used + ring->worst_group_bytes > ring->data_limit) {
+    if (data_used + pqw_worst_bytes_after(ring->writer, rows, present, row_count) > ring->data_limit) {
         return true;
     }
     return ring->journal_position + ring->journal_reserve_bytes > ring->config.journal_bytes;
@@ -394,7 +431,8 @@ static pqw_status write_rows(struct pqw_ring *ring, const pqw_value *rows, const
     }
     size_t columns = ring->config.column_count;
     while (row_count > 0) {
-        if (ring->started && segment_is_full(ring)) {
+        size_t batch = row_count < ROTATION_CHECK_ROWS ? row_count : ROTATION_CHECK_ROWS;
+        if (ring->started && segment_is_full(ring, rows, present, batch)) {
             pqw_status rotated = pqw_ring_rotate(ring);
             if (rotated != PQW_OK) {
                 return rotated;
@@ -407,7 +445,6 @@ static pqw_status write_rows(struct pqw_ring *ring, const pqw_value *rows, const
                 return started;
             }
         }
-        size_t batch = row_count < ROTATION_CHECK_ROWS ? row_count : ROTATION_CHECK_ROWS;
         pqw_status status = present ? pqw_write_rows_nullable(ring->writer, rows, present, batch)
                                     : pqw_write_rows(ring->writer, rows, batch);
         if (status != PQW_OK) {
@@ -494,6 +531,61 @@ pqw_status pqw_ring_segment_at(const char *partition_label, uint32_t segment_byt
         return PQW_ERR_ARGUMENT;
     }
     return read_header(partition, (uint64_t)index * segment_bytes, info);
+}
+
+pqw_status pqw_ring_find_segment_bytes(const char *partition_label, uint32_t *segment_bytes)
+{
+    if (!partition_label || !segment_bytes) {
+        return PQW_ERR_ARGUMENT;
+    }
+    const esp_partition_t *partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, partition_label);
+    if (!partition) {
+        return PQW_ERR_ARGUMENT;
+    }
+    for (uint32_t offset = 0; offset < partition->size; offset += SECTOR_BYTES) {
+        pqw_ring_segment_info info;
+        pqw_status status = read_header(partition, offset, &info);
+        if (status != PQW_OK) {
+            return status;
+        }
+        if (info.valid) {
+            *segment_bytes = info.segment_bytes;
+            return PQW_OK;
+        }
+    }
+    return PQW_ERR_STATE;
+}
+
+pqw_status pqw_ring_list(const char *partition_label, uint32_t segment_bytes, pqw_ring_segment_info *files, size_t capacity, size_t *count)
+{
+    if (!partition_label || !files || !count || segment_bytes == 0) {
+        return PQW_ERR_ARGUMENT;
+    }
+    size_t found = 0;
+    for (uint32_t index = 0;; index++) {
+        pqw_ring_segment_info info;
+        pqw_status status = pqw_ring_segment_at(partition_label, segment_bytes, index, &info);
+        if (status == PQW_ERR_ARGUMENT) {
+            break;
+        }
+        if (status != PQW_OK) {
+            return status;
+        }
+        if (!info.valid || !info.finalized || info.file_size == 0) {
+            continue;
+        }
+        if (found == capacity) {
+            return PQW_ERR_MEMORY;
+        }
+        size_t position = found++;
+        while (position > 0 && files[position - 1u].sequence > info.sequence) {
+            files[position] = files[position - 1u];
+            position--;
+        }
+        files[position] = info;
+    }
+    *count = found;
+    return PQW_OK;
 }
 
 pqw_status pqw_ring_erase(const char *partition_label)

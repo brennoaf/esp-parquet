@@ -85,6 +85,7 @@ struct pqr_column {
     const uint8_t *dictionary_values;
     pqr_bytes *dictionary_items;
     uint32_t levels_left;
+    uint32_t page_values;
     level_decoder definition;
     level_decoder repetition;
     value_kind kind;
@@ -721,6 +722,20 @@ static pqr_status setup_values(pqr_column *column, int32_t encoding, const uint8
         column->kind = VALUES_ITEMS;
         return PQR_OK;
     }
+    case PQR_ENCODING_ALP: {
+        if (type != PQR_FLOAT && type != PQR_DOUBLE) return PQR_ERR_UNSUPPORTED;
+        column->kind = VALUES_PLAIN;
+        if (start == end) return PQR_OK;
+        uint32_t capacity = (uint32_t)column->page_values;
+        uint8_t *decoded = take(column, top, (size_t)capacity * column->width + 8);
+        if (!decoded) return PQR_ERR_MEMORY;
+        size_t count = 0;
+        pqr_status status = pqr_alp_decode(start, end, type == PQR_DOUBLE, decoded, capacity, &count);
+        if (status != PQR_OK) return status;
+        column->values = decoded;
+        column->values_end = decoded + count * column->width;
+        return PQR_OK;
+    }
     default:
         return PQR_ERR_UNSUPPORTED;
     }
@@ -757,6 +772,7 @@ static pqr_status setup_data_page(pqr_column *column, const page_header *header,
         }
         if (status != PQR_OK) return status;
     }
+    column->page_values = count;
     status = setup_values(column, header->encoding, cursor, end, top);
     if (status != PQR_OK) return status;
     column->levels_left = count;
@@ -1073,6 +1089,9 @@ static size_t page_item_memory(const pqr_column_info *info, const page_header *h
     size_t items = align8(count * sizeof(pqr_bytes) + 8);
     size_t lengths = align8(count * sizeof(int32_t) + 4);
     bool bytes = info->type == PQR_BYTE_ARRAY || info->type == PQR_FIXED_LEN_BYTE_ARRAY;
+    if (header->encoding == PQR_ENCODING_ALP) {
+        return align8(count * sizeof(double) + 8);
+    }
     if (!bytes) {
         return 0;
     }

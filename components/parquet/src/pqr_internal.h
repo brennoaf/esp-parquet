@@ -40,6 +40,7 @@ enum {
     PQR_ENCODING_DELTA_BYTE_ARRAY = 7,
     PQR_ENCODING_RLE_DICTIONARY = 8,
     PQR_ENCODING_BYTE_STREAM_SPLIT = 9,
+    PQR_ENCODING_ALP = 10,
 };
 
 typedef struct {
@@ -146,5 +147,10 @@ pqr_status pqr_inflate(const uint8_t *input, size_t input_length, size_t *consum
 size_t pqr_zstd_workspace(void);
 pqr_status pqr_zstd_decompress(const uint8_t *input, size_t input_length, uint8_t *output, size_t output_length,
                                void *workspace);
+size_t pqr_brotli_workspace(void);
+pqr_status pqr_brotli_decompress(const uint8_t *input, size_t input_length, uint8_t *output, size_t output_length,
+                                 void *workspace);
+pqr_status pqr_alp_decode(const uint8_t *start, const uint8_t *end, bool wide, uint8_t *out, size_t capacity_values,
+                          size_t *decoded);
 
 #endif

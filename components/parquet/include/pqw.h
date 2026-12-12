@@ -23,12 +23,14 @@ typedef enum {
     PQW_INT64,
     PQW_FLOAT,
     PQW_DOUBLE,
+    PQW_BYTE_ARRAY,
 } pqw_type;
 
 typedef enum {
     PQW_PLAIN,
     PQW_DELTA_BINARY_PACKED,
     PQW_BYTE_STREAM_SPLIT,
+    PQW_RLE_DICTIONARY,
 } pqw_encoding;
 
 typedef enum {
@@ -42,6 +44,7 @@ typedef enum {
     PQW_LOGICAL_TIMESTAMP_MICROS,
     PQW_LOGICAL_DECIMAL,
     PQW_LOGICAL_INTEGER,
+    PQW_LOGICAL_STRING,
 } pqw_logical_kind;
 
 typedef struct {
@@ -61,11 +64,17 @@ typedef struct {
     bool optional;
 } pqw_column;
 
+typedef struct {
+    const uint8_t *data;
+    uint32_t length;
+} pqw_bytes;
+
 typedef union {
     int32_t i32;
     int64_t i64;
     float f32;
     double f64;
+    pqw_bytes bytes;
 } pqw_value;
 
 typedef struct {
@@ -109,11 +118,13 @@ typedef struct pqw_writer pqw_writer;
 
 size_t pqw_memory_size(const pqw_config *config);
 size_t pqw_journal_record_bytes(const pqw_config *config);
+size_t pqw_max_value_bytes(const pqw_column *column, size_t page_capacity);
 pqw_status pqw_open(pqw_writer **writer, const pqw_config *config, void *memory, size_t memory_size);
 pqw_status pqw_write_row(pqw_writer *writer, const pqw_value *row);
 pqw_status pqw_write_rows(pqw_writer *writer, const pqw_value *rows, size_t row_count);
 pqw_status pqw_write_rows_nullable(pqw_writer *writer, const pqw_value *rows, const uint8_t *present, size_t row_count);
 pqw_status pqw_flush_row_group(pqw_writer *writer);
+size_t pqw_worst_bytes_after(const pqw_writer *writer, const pqw_value *rows, const uint8_t *present, size_t row_count);
 pqw_status pqw_close(pqw_writer *writer);
 pqw_stats pqw_get_stats(const pqw_writer *writer);
 pqw_status pqw_recover(const pqw_sink *data, const pqw_journal *journal, uint8_t *scratch, size_t scratch_size);

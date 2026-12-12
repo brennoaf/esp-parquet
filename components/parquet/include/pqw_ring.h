@@ -38,6 +38,7 @@ typedef struct {
     bool valid;
     bool finalized;
     uint32_t sequence;
+    uint32_t segment_bytes;
     uint64_t file_offset;
     uint64_t file_size;
 } pqw_ring_segment_info;
@@ -54,6 +55,8 @@ pqw_status pqw_ring_close(pqw_ring *ring);
 void pqw_ring_abandon(pqw_ring *ring);
 pqw_ring_stats pqw_ring_get_stats(const pqw_ring *ring);
 pqw_status pqw_ring_segment_at(const char *partition_label, uint32_t segment_bytes, uint32_t index, pqw_ring_segment_info *info);
+pqw_status pqw_ring_find_segment_bytes(const char *partition_label, uint32_t *segment_bytes);
+pqw_status pqw_ring_list(const char *partition_label, uint32_t segment_bytes, pqw_ring_segment_info *files, size_t capacity, size_t *count);
 pqw_status pqw_ring_erase(const char *partition_label);
 
 #ifdef __cplusplus

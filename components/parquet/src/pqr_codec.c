@@ -304,6 +304,7 @@ size_t pqr_codec_workspace(pqr_codec codec)
     switch (codec) {
     case PQR_CODEC_GZIP: return pqr_inflate_workspace();
     case PQR_CODEC_ZSTD: return pqr_zstd_workspace();
+    case PQR_CODEC_BROTLI: return pqr_brotli_workspace();
     default: return 0;
     }
 }
@@ -329,8 +330,9 @@ pqr_status pqr_decompress(pqr_codec codec, const uint8_t *input, size_t input_le
     }
     case PQR_CODEC_ZSTD:
         return pqr_zstd_decompress(input, input_length, output, output_length, workspace);
-    case PQR_CODEC_LZO:
     case PQR_CODEC_BROTLI:
+        return pqr_brotli_decompress(input, input_length, output, output_length, workspace);
+    case PQR_CODEC_LZO:
         return PQR_ERR_UNSUPPORTED;
     }
     return PQR_ERR_UNSUPPORTED;

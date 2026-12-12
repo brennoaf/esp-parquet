@@ -10,6 +10,9 @@ idf_component_register(
         "src/pqw_stdio.c"
         "src/pqw_thrift.c"
         "src/pqw_writer.c"
+        "src/pqr_alp.c"
+        "src/pqr_brotli.c"
+        "src/pqr_brotli_tables.c"
         "src/pqr_codec.c"
         "src/pqr_column.c"
         "src/pqr_inflate.c"
@@ -29,6 +32,10 @@ idf_component_register(
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE -O2 -Wall -Wextra -Wshadow -Werror)
+
+if(DEFINED ENV{PQ_UBSAN})
+    target_compile_options(${COMPONENT_LIB} PRIVATE -fsanitize=undefined -fno-sanitize=shift-base)
+endif()
 
 if(CONFIG_IDF_TARGET_ESP32S3)
     target_compile_options(${COMPONENT_LIB} PRIVATE -mno-strict-align)
